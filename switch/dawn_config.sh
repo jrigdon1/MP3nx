@@ -1,0 +1,3 @@
+# configures tmp/nxdawn: Dawn (objects only, Null backend) and Tint for the Switch, with our own clang and no Docker
+export DEVKITPRO=C:/devkitPro PATH="/c/Program Files/CMake/bin:/d/mp3recomp/tools/llvm-mingw/bin:$PATH"; cd /d/mp3recomp/KartPadNX
+"/c/Program Files/CMake/bin/cmake.exe" -S ref/dawn -B D:/mp3recomp/tmp/nxdawn -G Ninja -DCMAKE_MAKE_PROGRAM=D:/mp3recomp/tools/ninja/ninja.exe -DCMAKE_TOOLCHAIN_FILE=D:/mp3recomp/switch/switch_toolchain.cmake -C switch/cmake/DawnOptions.cmake -DDAWN_ENABLE_VULKAN=OFF -DDAWN_ENABLE_NULL=ON -DTINT_BUILD_GLSL_WRITER=ON -DTINT_BUILD_NULL_WRITER=ON -DTINT_BUILD_SPV_READER=OFF -DTINT_BUILD_SPV_WRITER=OFF -DTINT_BUILD_GLSL_VALIDATOR=OFF -DDAWN_FETCH_DEPENDENCIES=OFF -DPython3_EXECUTABLE="$(cygpath -m "$(which python)")"

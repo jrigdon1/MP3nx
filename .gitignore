@@ -1,0 +1,6 @@
+work/
+SD/
+__pycache__/
+*.iso
+*.wbfs
+*.rvz
