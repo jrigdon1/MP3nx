@@ -139,8 +139,11 @@ private:
     uint32_t m_frames = 0, m_late = 0, m_sinceChange = 1u << 20, m_wait = 90, m_lines = 0;
 };
 }
+extern "C" void Prime3_LookFrame(); // prime3_look_natives.cpp
+
 extern "C" void Prime3_FrameEnd_803e9f78(CpuContext* ctx)
 {
+    Prime3_LookFrame();
     static const ::GuestFunctions::Entry frameEnd = ::GuestFunctions::BaseTranslation(0x803E9F78u);
     // The wait below would otherwise spin without retraces: wait here (at most ~100 ms) for the retrace that
     // counts the last frame down, as the game would on hardware.

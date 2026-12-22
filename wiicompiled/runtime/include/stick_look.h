@@ -14,6 +14,7 @@ enum class Mode : int {
     Locked,    // locked on: the view follows the target, the pointer aims around it
     Ball,      // Morph Ball: the game steers the camera
     VisorMenu, // visor select held: the pointer picks from the ring
+    Falling,   // the fall with Meta Ridley: the left stick moves Samus, the right one the pointer, which aims
 };
 
 struct Shared {
@@ -24,6 +25,7 @@ struct Shared {
     std::atomic<bool> hand{false};  // Samus works a panel: the pointer is her hand
     std::atomic<bool> lever{false}; // the game waits for a lever to be pushed, pulled or turned
     std::atomic<int64_t> seen{0};   // when the game last ran the player's controls, ms
+    std::atomic<int64_t> falling{-1000}; // when a frame of the falling fight last ended, ms
 };
 inline Shared g;
 
@@ -33,6 +35,7 @@ inline int64_t NowMs() {
 
 // The state for the host: free pointer unless the player's controls ran in the last moment.
 inline Mode Current() {
+    if (NowMs() - g.falling.load(std::memory_order_relaxed) <= 200) return Mode::Falling;
     if (NowMs() - g.seen.load(std::memory_order_relaxed) > 200) return Mode::Pointer;
     return static_cast<Mode>(g.mode.load(std::memory_order_relaxed));
 }

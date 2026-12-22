@@ -36,6 +36,8 @@ The first time you play, short stutters happen while the Switch prepares each ne
 card and go away as you play.
 
 Settings: SD:/switch/prime3/perf.cfg, one "name value" per line, for example:
+  look_invert 1      up/down inverted on the right stick
+  look_speed 120     look and aim speed in percent (100 is normal)
   steady 2           always 30 fps in handheld mode (saves battery)
   shader_workers 2   threads that prepare shaders (1-3)
   texture_workers 1  threads that prepare textures ahead (0-2)

@@ -263,7 +263,7 @@ int main(int, char**) {
     if (!LogOpen("sdmc:/switch/prime3/log.txt")) {
         return Stop("Cannot write sd:/switch/prime3/log.txt.");
     }
-    std::printf("[switch] started, build 38, program at %p, heap %p..%p (%zu MiB)\n", static_cast<void*>(_start), static_cast<void*>(fake_heap_start), static_cast<void*>(fake_heap_end),
+    std::printf("[switch] started, build 39, program at %p, heap %p..%p (%zu MiB)\n", static_cast<void*>(_start), static_cast<void*>(fake_heap_start), static_cast<void*>(fake_heap_end),
                 static_cast<size_t>(fake_heap_end - fake_heap_start) >> 20);
     std::printf("[sd] %s\n", way.c_str());
     std::cout.clear();

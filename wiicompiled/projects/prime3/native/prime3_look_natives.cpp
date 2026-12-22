@@ -47,6 +47,8 @@ bool VisorMenuOpen() {
 }
 // The fight with Meta Ridley is a fall: the view is fixed and the pointer aims.
 bool FallingFight() {
+    static const bool force = std::getenv("PRIME_FORCE_FALL") != nullptr; // test aid
+    if (force && StickLook::g.seen.load(std::memory_order_relaxed) != 0) return true;
     const uint32_t boss = Follow(Memory::Read32(0x8067C0E4u), {0x6E0u, 0x24u});
     if (boss == 0 || Memory::Read8(boss + 0xB3u) == 8) return false;
     const uint32_t name = Memory::Read32(boss + 0x150u);
@@ -201,6 +203,22 @@ float Raised(uint32_t player, uint32_t input) {
 }
 } // namespace
 
+// Once a frame, whether or not the game runs the player's usual controls (prime3_os_natives.cpp, frame end).
+extern "C" void Prime3_LookFrame() {
+    if (!StickLook::g.enabled.load(std::memory_order_relaxed)) return;
+    const int64_t now = StickLook::NowMs();
+    const bool falling = FallingFight() && !MenuPointer() && !VisorMenuOpen();
+    StickLook::g.falling.store(falling ? now : -1000, std::memory_order_relaxed);
+    static bool last = false;
+    static int lines = 0;
+    if (falling != last && lines < 100) {
+        ++lines;
+        std::printf("[look] falling fight %d (controls ran %lld ms ago, hand %d)\n", falling,
+                    static_cast<long long>(now - StickLook::g.seen.load(std::memory_order_relaxed)), StickLook::g.hand.load());
+    }
+    last = falling;
+}
+
 extern "C" void Prime3_LookBegin(uint32_t player, uint32_t input) {
     using StickLook::Mode;
     const int64_t now = StickLook::NowMs();
@@ -215,14 +233,15 @@ extern "C" void Prime3_LookBegin(uint32_t player, uint32_t input) {
     StickLook::g.lever.store(LeverInUse(), std::memory_order_relaxed);
     static const bool levers = std::getenv("PRIME_LEVER_TRACE") != nullptr;
     if (levers) TraceLevers(player, hand);
-    if (MenuPointer() || FallingFight()) s_mode = Mode::Pointer;
+    if (MenuPointer()) s_mode = Mode::Pointer;
+    else if (FallingFight()) s_mode = VisorMenuOpen() ? Mode::Pointer : Mode::Falling;
     else if (VisorMenuOpen()) s_mode = Mode::VisorMenu;
     else if (Memory::Read32(player + 0x358u) != 0) s_mode = Mode::Ball;
     else if (hand) s_mode = Mode::Pointer;
     else if (lock == 1 || lock == 3) s_mode = Mode::Locked;
     else s_mode = Mode::Look;
     StickLook::g.mode.store(static_cast<int>(s_mode), std::memory_order_relaxed);
-    if (s_mode == Mode::Ball || s_mode == Mode::Pointer || InCinematic()) s_holds = false;
+    if (s_mode == Mode::Ball || s_mode == Mode::Pointer || s_mode == Mode::Falling || InCinematic()) s_holds = false;
     // Somebody else set the angle since (the landing scene, a script): go on from there.
     if (s_holds && std::fabs(ReadF(player + 0x77Cu) - s_raise) > 0.001f) s_raise = ReadF(player + 0x77Cu);
     float camera = 0.0f;

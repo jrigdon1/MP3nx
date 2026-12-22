@@ -227,6 +227,13 @@ Controls FromPad(const PadInput& raw, const PadSettings& settings, State& s, flo
         c.pointerX = s.cursorX;
         c.pointerY = s.cursorY;
         aimX = aimY = 0.0f;
+    } else if (mode == Mode::Falling) {
+        // Only the right stick aims (the left one dodges), up and down as the player set it for looking.
+        s.cursorX = std::clamp(s.cursorX + in.rx * kPointerSpeed * settings.speed * dt, -1.0f, 1.0f);
+        s.cursorY = std::clamp(s.cursorY - in.ry * settings.upDown * kPointerSpeed * 1.4f * settings.speed * dt, -1.0f, 1.0f);
+        c.pointerX = s.cursorX;
+        c.pointerY = s.cursorY;
+        aimX = aimY = 0.0f;
     } else {
         // In the middle; the stick leans it towards a visor of the ring, or off the target while locked on.
         const float reach = mode == Mode::VisorMenu ? 0.6f : mode == Mode::Locked ? 0.45f : 0.0f;
@@ -251,7 +258,7 @@ Controls FromPad(const PadInput& raw, const PadSettings& settings, State& s, flo
     set(held(kR), Button::Down);
     set(held(kMinus), Button::One);
     set(held(kLeftPress) && !home && !handheldLayout, Button::Two);
-    const bool atLever = StickLook::g.hand || StickLook::g.lever;
+    const bool atLever = mode != Mode::Falling && (StickLook::g.hand || StickLook::g.lever);
     if (handheldLayout) {
         // A direction already held when the hand goes to or leaves a lever does not change its meaning.
         static uint32_t leverKeys = 0, plainKeys = 0;
@@ -588,7 +595,10 @@ static Controls SampleSources() {
     StickLook::g.enabled = wantsLook;
 
     Controls c;
-    if (PadInput script; PadScript(script)) return FromPad(script, {.trace = true}, s, dt);
+    if (PadInput script; PadScript(script)) {
+        static const float upDown = std::getenv("PRIME_LOOK_INVERT") != nullptr ? -1.0f : 1.0f;
+        return FromPad(script, {.upDown = upDown, .trace = true}, s, dt);
+    }
     if (Autopilot(now, c)) return c;
 #if defined(__SWITCH__)
     if (!InputBindings::InputBlocked()) return SampleSwitch(s, dt);
