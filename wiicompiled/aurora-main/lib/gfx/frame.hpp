@@ -12,7 +12,7 @@ namespace aurora::gfx::detail {
 // the frame after next until then, stalling the game thread for most of its frame budget.
 inline constexpr size_t FrameSlotCount = 3;
 #if defined(AURORA_GFX_DEKO3D)
-inline constexpr size_t StagingBufferCount = FrameSlotCount + 1; // 79 MiB each
+inline constexpr size_t StagingBufferCount = FrameSlotCount + 1; // 76 MiB each
 #else
 inline constexpr size_t StagingBufferCount = FrameSlotCount + 3;
 #endif

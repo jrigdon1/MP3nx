@@ -4,13 +4,10 @@
 
 namespace aurora::gfx {
 inline constexpr bool UseTextureBuffer = true;
-#if defined(AURORA_GFX_DEKO3D)
-inline constexpr uint64_t UniformBufferSize = 8388608; // 8 MiB; Prime 3 was seen to use 1.4
-#else
+// Prime 3 mostly uses 1.4 MiB, but its map screen went past 8 MiB when it showed the next objectives.
 inline constexpr uint64_t UniformBufferSize = 25165824; // 24 MiB
-#endif
-inline constexpr uint64_t VertexBufferSize = 5242880;   // 5 MiB
-inline constexpr uint64_t IndexBufferSize = 2097152;    // 2 MiB
+inline constexpr uint64_t VertexBufferSize = 8388608;   // 8 MiB
+inline constexpr uint64_t IndexBufferSize = 4194304;    // 4 MiB
 inline constexpr uint64_t StorageBufferSize = 25165824; // 24 MiB
 #if defined(AURORA_GFX_DEKO3D)
 inline constexpr uint64_t TextureUploadSize = 16777216; // 16 MiB; larger uploads go through the queue

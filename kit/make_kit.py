@@ -1,4 +1,4 @@
-# Assembles the Prime 3 Switch builder kit in D:/mp3recomp/kit/Prime3NX from this machine's build (build 38).
+# Assembles the Prime 3 Switch builder kit in D:/mp3recomp/kit/Prime3NX from this machine's build (build 44).
 # The kit holds no game code or data: the translated program, the game's data sections and anything else made from
 # the disc are produced on the user's PC from their own ISO by kit/build.py. Run: python kit/make_kit.py
 import glob, os, re, shutil, subprocess, sys

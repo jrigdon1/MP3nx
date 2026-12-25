@@ -219,6 +219,102 @@ extern "C" void Prime3_LookFrame() {
     last = falling;
 }
 
+// The Grapple Lasso button. The game throws (command 28) and yanks (29) on a swing of the Nunchuk; the yank counts only
+// when a new swing begins in a short time while the rope is taut, and a swing keeps its signal for 0.85 s, so an
+// emulated shake missed about every second time. The commands are answered from the button instead; a press is
+// remembered for a moment, so that one a little early still counts. Called at the start of GetPressInput 0x8006244C
+// and GetDigitalInput 0x800621C4 (scripts/patch_shards.py).
+//
+// The yank also needs a taut rope. The game takes the tension from the Nunchuk's gravity reading, (1 - upright) * 4, so
+// the player had to tilt it back; an emulated one stands upright and the rope never tightened. Prime3_LassoPull (in the
+// rope's routine 0x801744FC) takes the tension from the left stick pulled back as well. Prime3_LassoRope runs at the
+// start of the lasso point's own step 0x800DF758, which happens only while the rope is on: r3 +4 flags (0x20 taut),
+// +12 tension, +16 time until a yank counts, +24 angle off the wanted direction, +36 last result (4 yanked), +40 time
+// the rope may hang loose.
+namespace {
+struct Rope {
+    int64_t since = -10000; // when it got hold
+    int64_t step = -10000;  // its last step
+    int64_t used = -1;      // the press that has yanked
+    int64_t pull = -1;      // when the stick was last pulled back, -1 while it is not
+    int said = 0;
+} s_rope;
+bool RopeOn(int64_t now) { return now - s_rope.step <= 200; }
+} // namespace
+
+extern "C" bool Prime3_Lasso(uint32_t command, uint32_t held) {
+    if (command != 28 && command != 29) return false;
+    if (!StickLook::g.enabled.load(std::memory_order_relaxed)) return false;
+    const int64_t now = StickLook::NowMs(), pressed = StickLook::g.lasso.load(std::memory_order_relaxed);
+    const int64_t age = now - pressed;
+    if (command == 28) {
+        if (held != 0) return age <= 850;
+        if (RopeOn(now) || pressed == s_rope.used || age > 200) return false;
+        static int64_t said = -1;
+        static int lines = 0;
+        if (said != pressed && lines++ < 200) std::printf("[lasso] throw, %lld ms after the button\n", static_cast<long long>(age));
+        said = pressed;
+        return true;
+    }
+    // A yank: pressed since the rope got hold, not used yet. Pressed while pulling, it waits until the rope is tight.
+    if (!RopeOn(now) || pressed <= s_rope.since || pressed == s_rope.used) return false;
+    return s_rope.pull >= 0 ? pressed >= s_rope.pull - 1000 && age <= 2500 : age <= 1000;
+}
+
+extern "C" void Prime3_LassoPull(double* tension) {
+    if (!StickLook::g.enabled.load(std::memory_order_relaxed)) return;
+    *tension = std::max(*tension, static_cast<double>(StickLook::g.pull.load(std::memory_order_relaxed)));
+}
+
+extern "C" void Prime3_LassoRope(uint32_t rope) {
+    if (!StickLook::g.enabled.load(std::memory_order_relaxed)) return;
+    const int64_t now = StickLook::NowMs();
+    const uint32_t result = Memory::Read32(rope + 36);
+    if (!RopeOn(now)) {
+        s_rope.since = now;
+        s_rope.said = 0;
+        std::printf("[lasso] rope on\n");
+    } else if (result == 4 && s_rope.used != StickLook::g.lasso.load(std::memory_order_relaxed)) {
+        s_rope.used = StickLook::g.lasso.load(std::memory_order_relaxed);
+        std::printf("[lasso] yanked, %lld ms after the button\n", static_cast<long long>(now - s_rope.used));
+    }
+    s_rope.step = now;
+    const bool pulling = StickLook::g.pull.load(std::memory_order_relaxed) > 0.0f;
+    if (!pulling) s_rope.pull = -1;
+    else if (s_rope.pull < 0) s_rope.pull = now;
+    if (pulling) WriteF(rope + 24, 0.0f); // back is always the right way
+    const int state = 1 + (pulling ? 1 : 0) + ((Memory::Read8(rope + 4) & 0x20) != 0 ? 2 : 0);
+    static int lines = 0;
+    if (state != s_rope.said && lines++ < 300) {
+        std::printf("[lasso] stick %s, rope %s: tension %.2f, limit %.2f, %.2f s until a yank counts\n", pulling ? "back" : "free",
+                    state > 2 ? "taut" : "loose", ReadF(rope + 12), ReadF(rope + 28), ReadF(rope + 16));
+        s_rope.said = state;
+    }
+}
+
+// The game makes an input record for every step of its world out of the controller's state. At 60 pictures a second that
+// is one step for each reading of the controller; at 30 the two or three steps of a picture come at once, share a
+// reading, and each saw "just pressed": one press laid two Morph Ball bombs. Called at the end of the record's
+// constructor 0x8036D148: a repeated reading has no pressed and released marks, held stays. The record: +4 player,
+// +0x18 a count that rises with every reading, then three bytes for each signal, held/pressed/released.
+extern "C" void Prime3_InputRecord(uint32_t record) {
+    static uint32_t last[4] = {};
+    uint32_t& seen = last[Memory::Read32(record + 4) & 3];
+    const uint32_t count = Memory::Read32(record + 0x18u);
+    if (count == 0) return; // no controller behind it
+    if (count != seen) {
+        seen = count;
+        return;
+    }
+    for (const auto [at, signals] : {std::pair{244u, 64u}, {440u, 16u}, {492u, 12u}}) {
+        for (uint32_t i = 0; i < signals; ++i) {
+            const uint32_t s = record + at + i * 3;
+            if (Memory::Read8(s + 1) != 0) Memory::Write8(s + 1, 0);
+            if (Memory::Read8(s + 2) != 0) Memory::Write8(s + 2, 0);
+        }
+    }
+}
+
 extern "C" void Prime3_LookBegin(uint32_t player, uint32_t input) {
     using StickLook::Mode;
     const int64_t now = StickLook::NowMs();
@@ -226,6 +322,23 @@ extern "C" void Prime3_LookBegin(uint32_t player, uint32_t input) {
     StickLook::g.seen.store(now, std::memory_order_relaxed);
     if (!StickLook::g.enabled.load(std::memory_order_relaxed)) return;
     const uint32_t lock = Memory::Read32(player + 0x370u);
+    static const bool forceLock = std::getenv("PRIME_FORCE_LOCK") != nullptr; // test aid
+    // Test aid PRIME_INPUT_TRACE: the 64 on/off and 16 further signals the game made of the controllers this frame.
+    static const bool inputs = std::getenv("PRIME_INPUT_TRACE") != nullptr;
+    if (inputs) {
+        static uint8_t last[132];
+        for (uint32_t i = 0; i < 92; ++i) {
+            const uint32_t at = i < 64 ? 244 + i * 3 : i < 80 ? 440 + (i - 64) * 3 : 492 + (i - 80) * 3;
+            const uint8_t v = Memory::Read8(input + at);
+            if (v != last[i]) std::printf("[input] %lld signal %u = %u\n", static_cast<long long>(now), i, last[i] = v);
+        }
+        static int analog = 0;
+        if (++analog % 1 == 0 && std::getenv("PRIME_INPUT_TRACE")[0] == '2') {
+            std::printf("[analog] %lld", static_cast<long long>(now));
+            for (uint32_t i = 0; i < 46; ++i) std::printf(" %.2f", ReadF(input + 56 + i * 4));
+            std::printf("\n");
+        }
+    }
     // How many scripts hold the player in place (the game's SetPlayerImmovable): Samus works a panel, a keypad or a
     // lever. The pointer is her hand then.
     const bool hand = Memory::Read32(player + 0x3E70u) != 0;
@@ -238,7 +351,7 @@ extern "C" void Prime3_LookBegin(uint32_t player, uint32_t input) {
     else if (VisorMenuOpen()) s_mode = Mode::VisorMenu;
     else if (Memory::Read32(player + 0x358u) != 0) s_mode = Mode::Ball;
     else if (hand) s_mode = Mode::Pointer;
-    else if (lock == 1 || lock == 3) s_mode = Mode::Locked;
+    else if (lock == 1 || lock == 3 || forceLock) s_mode = Mode::Locked; // 3: on a grapple point, zip lines too (0x80182824)
     else s_mode = Mode::Look;
     StickLook::g.mode.store(static_cast<int>(s_mode), std::memory_order_relaxed);
     if (s_mode == Mode::Ball || s_mode == Mode::Pointer || s_mode == Mode::Falling || InCinematic()) s_holds = false;
@@ -281,6 +394,84 @@ extern "C" void Prime3_LookPitch(uint32_t player, uint32_t input) {
 
 extern "C" void Prime3_LookYaw(CpuContext* ctx, uint32_t player, uint32_t stack) {
     if (!StickLook::g.enabled.load(std::memory_order_relaxed)) return;
+    // Test aid PRIME_ROPE_TEST=<seconds until a yank counts>: a made-up lasso point, on for as long as the test runs, worked by
+    // the game's own step 0x800DF758 with the stick and button as they are.
+    static const char* ropeTest = std::getenv("PRIME_ROPE_TEST");
+    if (ropeTest != nullptr) {
+        static const ::GuestFunctions::Entry step = ::GuestFunctions::BaseTranslation(0x800DF758u);
+        static uint32_t keep[12] = {};
+        static int64_t first = 0, last = 0;
+        static int yanks = 0;
+        const int64_t t = StickLook::NowMs();
+        if (first == 0) first = last = t;
+        if (t - first > 3000) { // the button is first a throw
+            const CpuContext before = *ctx;
+            const uint32_t at = stack - 0x800u, rope = at, par = at + 0x40u, mgr = at + 0x80u, slot = at + 0xC0u;
+            if (keep[1] == 0) keep[1] = 0xD0000000u; // on, got hold
+            for (uint32_t i = 0; i < 12; ++i) Memory::Write32(rope + i * 4, keep[i]);
+            for (uint32_t i = 0; i < 16; ++i) Memory::Write32(par + i * 4, 0);
+            WriteF(par + 12, static_cast<float>(std::atof(ropeTest)));
+            Memory::Write32(mgr + 40, slot - 8580u);
+            Memory::Write32(slot, player);
+            double tension = 0.0;
+            Prime3_LassoPull(&tension);
+            WriteF(rope + 12, static_cast<float>(tension));
+            WriteF(rope + 24, 0.3f);
+            WriteF(rope + 28, 0.7f);
+            ctx->gpr[1] = stack - 0x1000u;
+            ctx->gpr[3] = rope;
+            ctx->gpr[4] = mgr;
+            ctx->gpr[5] = par;
+            ctx->fpr[1].d = static_cast<double>(t - last) / 1000.0;
+            step(ctx);
+            const uint32_t result = ctx->gpr[3];
+            *ctx = before;
+            Memory::Write32(rope + 36, result);
+            for (uint32_t i = 0; i < 12; ++i) keep[i] = Memory::Read32(rope + i * 4);
+            if (result != 0) std::printf("[ropetest] %lld result %u (yanks %d)\n", static_cast<long long>(t - first), result, yanks += result == 4);
+        }
+        last = t;
+        static bool raw = true;
+        if (raw) {
+            raw = false;
+            const uint32_t pad = Memory::Read32(Memory::Read32(ctx->gpr[13] - 9640u) + 2700u) + 65536u;
+            std::printf("[ropetest] Nunchuk gravity %.2f %.2f %.2f\n", ReadF(pad - 6984u), ReadF(pad - 6980u), ReadF(pad - 6976u));
+        }
+    }
+    static bool commands = std::getenv("PRIME_INPUT_TRACE") != nullptr; // once: what each command listens to
+    if (commands) {
+        commands = false;
+        for (uint32_t a = 0x805932F8u; a < 0x80593700u && IsPointer(Memory::Read32(a)); a += 16) {
+            std::printf("[check] %X ", a);
+            for (uint32_t s = Memory::Read32(a); Memory::Read8(s) != 0; ++s) std::putchar(Memory::Read8(s));
+            std::printf(" %X %X %X\n", Memory::Read32(a + 4), Memory::Read32(a + 8), Memory::Read32(a + 12));
+        }
+        static const ::GuestFunctions::Entry find = ::GuestFunctions::BaseTranslation(0x802E88C4u);
+        for (uint32_t i = 0; i < 100; ++i) {
+            const CpuContext before = *ctx;
+            ctx->gpr[1] = stack;
+            ctx->gpr[3] = Memory::Read32(ctx->gpr[13] - 10808u);
+            ctx->gpr[4] = i;
+            find(ctx);
+            const uint32_t e = ctx->gpr[3];
+            *ctx = before;
+            if (!IsPointer(e)) continue;
+            std::printf("[command] %u:", i);
+            for (uint32_t k = 0; k < 48; ++k) std::printf(" %X", Memory::Read32(e + k * 4));
+            {
+                static const ::GuestFunctions::Entry ids = ::GuestFunctions::BaseTranslation(0x802E8D9Cu);
+                const CpuContext again = *ctx;
+                ctx->gpr[1] = stack;
+                ctx->gpr[3] = stack + 0x90u;
+                ctx->gpr[4] = Memory::Read32(ctx->gpr[13] - 10808u);
+                ctx->gpr[5] = i;
+                ids(ctx);
+                *ctx = again;
+                std::printf(" | ids %d %d %d", static_cast<int>(Memory::Read32(stack + 0x90u)), static_cast<int>(Memory::Read32(stack + 0x94u)), static_cast<int>(Memory::Read32(stack + 0x98u)));
+            }
+            std::printf("\n");
+        }
+    }
     if (s_mode != StickLook::Mode::Look && s_mode != StickLook::Mode::VisorMenu) return;
     const float turn = s_mode == StickLook::Mode::Look ? -StickLook::g.turn.load(std::memory_order_relaxed) : 0.0f;
     static const ::GuestFunctions::Entry setTurn = ::GuestFunctions::BaseTranslation(0x80139074u); // SetAngularVelocityOR

@@ -22,6 +22,8 @@ struct Shared {
     std::atomic<float> turn{0.0f};  // radians per second, to the right
     std::atomic<float> raise{0.0f}; // radians per second, up
     std::atomic<int> mode{0};
+    std::atomic<int64_t> lasso{-10000}; // when the Grapple Lasso button was last pressed, ms
+    std::atomic<float> pull{0.0f};      // the left stick pulled back on foot, 0 to 1: tightens the lasso's rope
     std::atomic<bool> hand{false};  // Samus works a panel: the pointer is her hand
     std::atomic<bool> lever{false}; // the game waits for a lever to be pushed, pulled or turned
     std::atomic<int64_t> seen{0};   // when the game last ran the player's controls, ms

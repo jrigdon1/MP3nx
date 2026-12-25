@@ -260,10 +260,17 @@ int main(int, char**) {
     }
     chdir(kFolder);
     const std::string way = DirectCard(); // before the log is opened
+    // The last four logs stay as log_1.txt (the newest) to log_4.txt: starting again after a crash used to erase its log.
+    for (int i = 4; i > 0; --i) {
+        const std::string to = "sdmc:/switch/prime3/log_" + std::to_string(i) + ".txt";
+        const std::string from = i == 1 ? "sdmc:/switch/prime3/log.txt" : "sdmc:/switch/prime3/log_" + std::to_string(i - 1) + ".txt";
+        struct stat old {};
+        if (stat(from.c_str(), &old) == 0) rename(from.c_str(), to.c_str());
+    }
     if (!LogOpen("sdmc:/switch/prime3/log.txt")) {
         return Stop("Cannot write sd:/switch/prime3/log.txt.");
     }
-    std::printf("[switch] started, build 39, program at %p, heap %p..%p (%zu MiB)\n", static_cast<void*>(_start), static_cast<void*>(fake_heap_start), static_cast<void*>(fake_heap_end),
+    std::printf("[switch] started, build 44, program at %p, heap %p..%p (%zu MiB)\n", static_cast<void*>(_start), static_cast<void*>(fake_heap_start), static_cast<void*>(fake_heap_end),
                 static_cast<size_t>(fake_heap_end - fake_heap_start) >> 20);
     std::printf("[sd] %s\n", way.c_str());
     std::cout.clear();

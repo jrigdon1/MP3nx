@@ -99,6 +99,10 @@ public:
 #endif
         }();
         if (!on) return 0;
+#if !defined(__SWITCH__)
+        static const bool always = std::getenv("PRIME_STEADY")[0] == '2'; // 30 at all times, as on the Switch
+        if (always) return 2;
+#endif
         if (needed > 8) return m_steady ? 2 : 0; // loading or a pause
 #if defined(__SWITCH__)
         static const int mode = kartpad_opt("steady", 1);
@@ -217,6 +221,24 @@ extern "C" void Prime3_FrameEnd_803e9f78(CpuContext* ctx)
 }
 REGISTER_NATIVE_WRAPPER_AS(0x803E9F78, Prime3_FrameEnd_803e9f78, "Prime3 frame end: deliver due retraces");
 
+// Timer and completion callbacks run on the current thread's own registers, as a call would. Where the game itself is
+// about to go on with those registers they have to be put back: a timer that fired during a save left something else in
+// r3, and the save-file wait read from address 0x3FF00014 (log 37, crash at the gunship).
+static void Prime3_ServiceCallbacks(CpuContext* ctx)
+{
+    const CpuContext before = *ctx;
+    OS_HLE_ProcessAlarms(32);
+    static const bool test = std::getenv("PRIME_CLOBBER_TEST") != nullptr; // as if a timer had fired every time
+    if (test) ctx->gpr[3] = 0x3FF00000u;
+    if (ctx->gpr[3] != before.gpr[3]) {
+        static int lines[2] = {};
+        const bool save = before.gpr[3] != 0; // the save-file wait, with the file in r3; else the resource poll
+        if (lines[save]++ < 5)
+            std::printf("[callbacks] %s: registers put back after a timer (r3 %08X -> %08X)\n", save ? "save file" : "resource", ctx->gpr[3], before.gpr[3]);
+    }
+    *ctx = before;
+}
+
 // ---- Resource poll 0x803BB9F0: deliver queued IOS callbacks while a load blocks on it (first boot 22-24). ----
 // The blocking resource get (0x803BA3FC) loops on this poll with no yield until the resource's request is done.
 // At boot the request is the save manager's (completion check 0x803F9F28), which finishes only when its NAND
@@ -228,7 +250,7 @@ extern "C" void Prime3_ResourcePoll_803bb9f0(CpuContext* ctx)
     static const ::GuestFunctions::Entry poll = ::GuestFunctions::BaseTranslation(0x803BB9F0u);
     poll(ctx);
     if (ctx->gpr[3] == 0) {
-        OS_HLE_ProcessAlarms(32);
+        Prime3_ServiceCallbacks(ctx);
     }
 }
 REGISTER_NATIVE_WRAPPER_AS(0x803BB9F0, Prime3_ResourcePoll_803bb9f0, "Prime3 resource poll: deliver queued IOS callbacks");
@@ -248,7 +270,7 @@ extern "C" void Prime3_SaveFileWait_803fa688(CpuContext* ctx)
         if (Memory::Read32(file + 20) == 0) break;
         const int32_t status = static_cast<int32_t>(Memory::Read32(file + 16));
         if (status != 0 && status != -127) break;
-        OS_HLE_ProcessAlarms(32);
+        Prime3_ServiceCallbacks(ctx);
         std::this_thread::sleep_for(std::chrono::microseconds(500));
     }
     wait(ctx);

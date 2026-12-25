@@ -153,15 +153,16 @@ void Motion(State& s, float dt, float target, float twist, Controls& c) {
 // A Switch-style controller, laid out like Metroid Prime 4's "Dual Stick":
 //   left stick   move                          + (held)      Hypermode
 //   right stick  look; cursor in menus         -             menu and map (1)
+//   L            Grapple Lasso on foot: throw, again to yank; back in menus, boost in the ball
 //   ZL (held)    lock on                       left stick pressed   2
-//   ZR, A        fire, use, bomb; OK           right stick pressed  Grapple Lasso (shakes the Nunchuk)
+//   ZR, A        fire, use, bomb; OK           right stick pressed  Grapple Lasso
 //   R            missile                       D-pad up / down      push / pull a lever  } or motion, see
-//   B, L         jump, boost; back             D-pad left / right   twist a lever        } lever_motion.h
+//   B            jump, boost; back             D-pad left / right   twist a lever        } lever_motion.h
 //   Y            Morph Ball                    both sticks pressed  HOME of the Wii
 //   X (held)     visor ring; jump in the ball
 // In handheld mode, the layout many PrimeHack players use with an Xbox controller (by the names on the buttons):
 //   ZR, A        fire                          D-pad up / down      1 / 2 (map / help)
-//   B, L         jump                          D-pad left / right   - / + (visor ring / Hypermode)
+//   B            jump                          D-pad left / right   - / + (visor ring / Hypermode)
 //   R            missile                       -             1 (map)
 //   Y            Morph Ball                    +             HOME of the Wii
 //   X            jump in the ball (a shake of the remote)        ZL   scan, lock on
@@ -238,8 +239,10 @@ Controls FromPad(const PadInput& raw, const PadSettings& settings, State& s, flo
         // In the middle; the stick leans it towards a visor of the ring, or off the target while locked on.
         const float reach = mode == Mode::VisorMenu ? 0.6f : mode == Mode::Locked ? 0.45f : 0.0f;
         const float ease = 1.0f - std::exp(-18.0f * dt);
+        // Locked is also what swinging and riding a zip line look like (player+0x370 = 3): up and down as set for looking.
+        const float upDown = mode == Mode::Locked ? settings.upDown : 1.0f;
         aimX += (in.rx * reach - aimX) * ease;
-        aimY += (-in.ry * reach - aimY) * ease;
+        aimY += (-in.ry * upDown * reach - aimY) * ease;
         if (reach == 0.0f) aimX = aimY = 0.0f;
         c.pointerX = aimX;
         c.pointerY = aimY;
@@ -254,7 +257,19 @@ Controls FromPad(const PadInput& raw, const PadSettings& settings, State& s, flo
         if (on) b |= bit;
     };
     set(held(kA | kZR), Button::A);
-    set(held(kB | kL), Button::B);
+    // L: Grapple Lasso, throw and again to yank, while Samus walks or is locked on; else as B. What it means is settled
+    // when it is pressed.
+    static uint32_t lastDown = 0;
+    static bool lassoL = false;
+    const uint32_t pressedNow = in.down & ~lastDown;
+    lastDown = in.down;
+    const bool onFoot = mode == Mode::Look || mode == Mode::Locked;
+    if ((pressedNow & kL) != 0) lassoL = onFoot;
+    const uint32_t lassoStick = handheldLayout ? kLeftPress : kRightPress; // the stick keeps doing it as well
+    if (onFoot && (pressedNow & (kL | lassoStick)) != 0 && !(held(kLeftPress) && held(kRightPress)))
+        StickLook::g.lasso = StickLook::NowMs();
+    StickLook::g.pull = onFoot ? std::clamp((-in.ly - 0.3f) / 0.4f, 0.0f, 1.0f) : 0.0f;
+    set(held(kB) || (held(kL) && !lassoL), Button::B);
     set(held(kR), Button::Down);
     set(held(kMinus), Button::One);
     set(held(kLeftPress) && !home && !handheldLayout, Button::Two);
@@ -281,7 +296,8 @@ Controls FromPad(const PadInput& raw, const PadSettings& settings, State& s, flo
     c.z = held(kZL);
     c.c = held(kY);
     c.shakeRemote = held(kX) && (ball || handheldLayout);
-    c.shakeNunchuk = handheldLayout ? held(kLeftPress) : held(kRightPress) && !home;
+    // On foot the stick works the lasso itself (above); elsewhere it shakes the Nunchuk.
+    c.shakeNunchuk = !onFoot && (handheldLayout ? held(kLeftPress) : held(kRightPress) && !home);
     if (bothIn) c.shakeRemote = c.shakeNunchuk = true;
     // Levers: the D-pad, or the controller's own movement while Samus has her hand out.
     static LeverMotion::Reader reader;
@@ -688,8 +704,38 @@ static Controls SampleSources() {
     return c;
 }
 
+// Test aid PRIME_THROW_TEST="seconds g cycles;...": one of these Nunchuk throws after the other, every two seconds.
+void ThrowTest(Controls& c) {
+    static const auto throws = [] {
+        std::vector<std::array<float, 3>> v;
+        const char* p = std::getenv("PRIME_THROW_TEST");
+        std::array<float, 3> a{};
+        int used = 0;
+        while (p != nullptr && std::sscanf(p, "%f %f %f%n", &a[0], &a[1], &a[2], &used) == 3) {
+            v.push_back(a);
+            p += used;
+            if (*p == ';') ++p;
+        }
+        return v;
+    }();
+    static int64_t start = 0;
+    if (throws.empty() || StickLook::g.seen == 0) return;
+    if (start == 0) start = StickLook::NowMs();
+    const float t = (StickLook::NowMs() - start) / 1000.0f - 3.0f;
+    if (t < 0.0f) return;
+    const size_t which = static_cast<size_t>(t / 2.0f);
+    if (which >= throws.size()) return;
+    const float at = std::fmod(t, 2.0f);
+    const auto& one = throws[which];
+    static size_t last = ~size_t{0};
+    if (which != last) std::printf("[throw] %lld %.2f s %.1f g %.1f cycles\n", static_cast<long long>(StickLook::NowMs()), one[0], one[1], one[2]);
+    last = which;
+    if (at < one[0]) c.nunchukThrow = one[1] * std::sin(at / one[0] * one[2] * 6.2831853f);
+}
+
 Controls SampleHost() {
     Controls c = SampleSources();
+    ThrowTest(c);
     // The game takes the Nunchuk stick's middle when the Nunchuk connects, so a stick held during the start would
     // leave Samus walking for the whole session. It is not needed before the player first has control.
     if (StickLook::g.seen == 0) c.stickX = c.stickY = 0.0f;

@@ -21,8 +21,9 @@ See `README.txt` in the kit for controls and settings.
 
 ## What works
 
-- Plays through the game on a Switch at 720p; aims at 30 fps, with a steady-30 option.
-- Prime 4-style button layout and on-screen prompts; motion gestures by tilting in handheld, Joy-Con motion docked.
+- Tested on a real Switch from the start through Bryyo and into SkyTown, at 720p; aims at 30 fps, with a steady-30
+  option. Later areas are not tested yet.
+- Prime 4-style button layout (the prompts on screen still show the Wii buttons); motion gestures by tilting in handheld, Joy-Con motion docked.
 - Saves, sound, scanning.
 
 Known issues: short stutters the first time each new shader or area is seen; occasional sound drops in heavy combat.

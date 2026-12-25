@@ -29,6 +29,9 @@ rebuild a newer kit version without the disc image.
 
 Controls (Prime 4-like)
 - Left stick: move. Right stick or aiming with the Joy-Cons' motion: look/aim.
+- L: Grapple Lasso while on foot: press to throw; then pull the left stick back and press L
+  again to yank. B jumps. In menus L goes back, in the
+  Morph Ball it boosts.
 - See the on-screen button prompts; motion gestures (pull, push, twist) use the Joy-Cons when docked and tilting
   the console in handheld mode.
 
@@ -36,7 +39,8 @@ The first time you play, short stutters happen while the Switch prepares each ne
 card and go away as you play.
 
 Settings: SD:/switch/prime3/perf.cfg, one "name value" per line, for example:
-  look_invert 1      up/down inverted on the right stick
+  look_invert 1      up/down inverted on the right stick, also when locked on
+                     and on zip lines
   look_speed 120     look and aim speed in percent (100 is normal)
   steady 2           always 30 fps in handheld mode (saves battery)
   shader_workers 2   threads that prepare shaders (1-3)

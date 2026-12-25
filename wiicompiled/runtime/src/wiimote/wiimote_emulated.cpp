@@ -441,6 +441,8 @@ void Remote::WriteExtension(const Controls& controls, uint64_t nowUs, uint8_t* d
         y += s;
         z -= s;
     }
+    y += controls.nunchukThrow * kNunchukG;
+    z -= controls.nunchukThrow * kNunchukG;
     const int ax = Clamp10(x), ay = Clamp10(y), az = Clamp10(z);
     dst[0] = stick(controls.stickX);
     dst[1] = stick(controls.stickY);

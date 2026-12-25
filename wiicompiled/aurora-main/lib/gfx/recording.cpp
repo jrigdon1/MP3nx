@@ -21,6 +21,7 @@
 #endif
 #include "../window.hpp"
 
+#include <cstdlib>
 #include <array>
 
 #if defined(__SWITCH__)
@@ -1339,6 +1340,34 @@ bool uniform_space_available(size_t length, size_t count, size_t reserve) noexce
   const size_t alignment = resources().limits.minUniformBufferOffsetAlignment;
   const size_t needed = count * AURORA_ALIGN(length, alignment) + alignment + reserve;
   return uniforms.size() + needed <= uniforms.capacity();
+}
+
+bool draw_space_available(size_t vertexBytes, size_t indexBytes) noexcept {
+  if (!g_recorder.active()) {
+    return true;
+  }
+  // Test aid: a small uniform limit shows what a full buffer does.
+  static const size_t testLimit = [] {
+    const char* text = std::getenv("AURORA_TEST_UNIFORM_KIB");
+    return text != nullptr ? static_cast<size_t>(std::strtoul(text, nullptr, 10)) << 10 : size_t{0};
+  }();
+  const auto fits = [](const ByteBuffer& buffer, size_t needed) {
+    return buffer.owned() || buffer.size() + needed <= buffer.capacity();
+  };
+  // The reserves are for what is still pushed after the last draw: resolves, the end of the frame, fog tables.
+  const auto& frame = current_frame_packet();
+  const bool ok = fits(frame.uniforms, 256 << 10) && fits(frame.verts, vertexBytes + (64 << 10)) &&
+                  fits(frame.indices, indexBytes + (192 << 10)) && fits(frame.storage, 4 << 20) &&
+                  (testLimit == 0 || frame.uniforms.size() < testLimit);
+  if (!ok) {
+    static uint64_t left = 0;
+    if (++left <= 3 || left % 10000 == 0) {
+      Log.warn("Frame buffers full, {} draws left out so far: uniforms {} KiB, vertices {}, indices {}, storage {}", left,
+               frame.uniforms.size() >> 10, frame.verts.size() >> 10, frame.indices.size() >> 10,
+               frame.storage.size() >> 10);
+    }
+  }
+  return ok;
 }
 
 Range push_storage(const uint8_t* data, size_t length) {

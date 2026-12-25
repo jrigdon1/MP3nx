@@ -53,6 +53,7 @@ struct Controls {
     bool c = false;
     bool z = false;
     bool shakeNunchuk = false;
+    float nunchukThrow = 0.0f; // g: the Nunchuk thrown forward (+) or pulled back (-), added to its rest
     // What the accelerometers read, in g, where the host has real ones (the Switch's Joy-Cons); otherwise they are made
     // up from the values above. Axes of the Wii Remote: x to its left, y to its front, z up; level and at rest 0, 0, 1.
     bool realAccel = false;

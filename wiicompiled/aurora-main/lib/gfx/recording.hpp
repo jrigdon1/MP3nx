@@ -95,6 +95,9 @@ Range push_uniform(const uint8_t* data, size_t length);
 std::pair<std::span<uint8_t>, Range> map_uniform(size_t length);
 // Whether `count` more aligned uniform blocks of `length` bytes fit while leaving `reserve` bytes free.
 bool uniform_space_available(size_t length, size_t count, size_t reserve) noexcept;
+// Whether one more draw with this much vertex and index data fits this frame's buffers. They cannot grow, so a draw
+// that does not fit has to be left out.
+bool draw_space_available(size_t vertexBytes, size_t indexBytes) noexcept;
 template <typename T>
 Range push_uniform(const T& data) {
   return push_uniform(reinterpret_cast<const uint8_t*>(&data), sizeof(T));
