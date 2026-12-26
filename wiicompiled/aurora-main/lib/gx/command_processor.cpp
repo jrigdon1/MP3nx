@@ -8,7 +8,9 @@
 #include "dolphin/gx/GXAurora.h"
 #include "frame_interpolation.hpp"
 #include "gx.hpp"
+#include "mesh.hpp"
 #include "pipeline.hpp"
+#include "../gfx/pipeline_cache.hpp"
 #include "readback.hpp"
 #include "regs.hpp"
 #include "shader_info.hpp"
@@ -20,10 +22,17 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <span>
 #include <unordered_map>
 #include <vector>
+#include <atomic>
+#include <memory>
+
+#if defined(__SWITCH__)
+extern "C" int kartpad_opt(const char* key, int fallback);
+#endif
 
 namespace aurora::gx::fifo {
 namespace {
@@ -146,6 +155,9 @@ struct DrawCache {
   u8 lineMode = 0;
   bool hasPipeline = false;
   gfx::Range uniformRange{};
+  MatrixUse matrixUse{};      // by the shader; the position matrix comes with the draw
+  bool indexedMatrices = false; // position matrices chosen by the vertices
+  u32 uniformPnMtx = 0;       // position and normal matrices written in uniformRange
   gfx::Range fogRange{};
   FogRangeLutKey fogRangeKey{};
   bool hasFogRange = false;
@@ -513,11 +525,198 @@ struct ArrayUpload {
 };
 static std::unordered_map<const uint8_t*, std::vector<ArrayUpload>> sArrayUploads;
 
-void reset_array_uploads() noexcept { sArrayUploads.clear(); }
+// What the draws of a picture are made of, every 900 frames ("[draws]" in the log). FIFO thread only.
+struct DrawStats {
+  struct Material {
+    u32 stages = 0, textures = 0, uniformSize = 0;
+    bool lit = false, fog = false, blend = false, indirect = false, indexed = false, manyMatrices = false;
+    uint64_t draws = 0, vertices = 0;
+  };
+  std::unordered_map<HashType, Material> materials;
+  Material* current = nullptr;
+  uint64_t frames = 0, draws = 0, merged = 0, configs = 0, pipelines = 0, uniforms = 0, uniformBytes = 0, binds = 0;
+  uint64_t meshes = 0, meshPrimitives = 0, arrayBytes = 0, arrayBytesKept = 0;
+};
+static DrawStats sStats;
+
+// What a pipeline config means, worked out once. The game goes back and forth between some 150 of them, hundreds of
+// times a frame; the config is 1 KiB.
+struct KnownMaterial {
+  ShaderInfo info;
+  MatrixUse matrixUse;
+  bool indexedMatrices = false;
+  HashType statsKey = 0;
+  // Pipelines found built, by render target layout; two layouts are usual.
+  std::array<std::pair<uint64_t, gfx::PipelineRef>, 4> built{};
+  u32 builtCount = 0;
+};
+static std::unordered_map<HashType, KnownMaterial> sKnownMaterials;
+
+static void stats_material(const PipelineConfig& config, const ShaderInfo& info, HashType key) noexcept {
+  auto& m = sStats.materials[key];
+  sStats.current = &m;
+  if (m.uniformSize != 0) {
+    return;
+  }
+  m.stages = config.shaderConfig.tevStageCount;
+  m.textures = static_cast<u32>(info.sampledTextures.count());
+  m.uniformSize = info.uniformSize;
+  m.lit = info.lightingEnabled;
+  m.fog = info.usesFog;
+  m.blend = config.blendMode == GX_BM_BLEND;
+  m.indirect = info.usedIndStages.any();
+  m.indexed = info.indexAttr.any();
+  m.manyMatrices = g_gxState.vtxDesc[GX_VA_PNMTXIDX] != GX_NONE;
+}
+
+static void stats_frame() noexcept {
+  auto& s = sStats;
+  if (++s.frames < 900) {
+    return;
+  }
+  const double n = static_cast<double>(s.frames);
+  std::vector<std::pair<HashType, const DrawStats::Material*>> order;
+  uint64_t total = 0;
+  for (const auto& [key, m] : s.materials) {
+    if (m.draws != 0) {
+      order.emplace_back(key, &m);
+      total += m.draws;
+    }
+  }
+  std::sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.second->draws > b.second->draws; });
+  std::printf("[draws] per frame: %.0f draws, %.0f joined to the one before; state read again %.0f, pipeline changed %.0f, "
+              "textures bound %.0f, uniform blocks %.0f (%.0f KiB); %zu materials; ready shapes %.0f (of %.0f primitives); arrays copied %.0f KiB, kept %.0f KiB\n",
+              s.draws / n, s.merged / n, s.configs / n, s.pipelines / n, s.binds / n, s.uniforms / n,
+              s.uniformBytes / n / 1024, order.size(), s.meshes / n, s.meshPrimitives / n, s.arrayBytes / n / 1024, s.arrayBytesKept / n / 1024);
+  uint64_t sum = 0;
+  for (size_t i = 0; i < order.size() && i < 12; ++i) {
+    const auto& m = *order[i].second;
+    sum += m.draws;
+    std::printf("[draws]  %08x %.1f draws (%.0f%%, so far %.0f%%), %.0f vertices each, %u stages, %u textures, uniforms %u%s%s%s%s%s%s\n",
+                static_cast<u32>(order[i].first), m.draws / n, 100.0 * m.draws / total, 100.0 * sum / total,
+                static_cast<double>(m.vertices) / m.draws, m.stages, m.textures, m.uniformSize, m.lit ? " lit" : "",
+                m.fog ? " fog" : "", m.blend ? " blend" : "", m.indirect ? " indirect" : "", m.indexed ? " indexed" : "",
+                m.manyMatrices ? " matrices" : "");
+  }
+  s = {};
+}
+
+// Most vertex arrays are level geometry that never changes, some 5 MiB of it in every frame. Hashing and copying it
+// each time also pushed the game's own data out of the cache all cores share (47% of the game thread's samples are loads
+// from game memory). An array found the same in several frames is copied once more into a part of the GPU buffer that
+// lasts; later frames read it there as long as the guest has not written to it.
+struct KeptArray {
+  u32 size = 0;
+  HashType hash = 0;
+  uint64_t generation = 0;
+  u32 streak = 0;   // frames in a row with the same contents
+  u32 lastFrame = 0;
+  u32 changes = 0;  // times it changed after all; such arrays are left alone
+  u32 offset = 0;   // in the kept area, valid with `done`
+  std::shared_ptr<std::atomic<bool>> done;
+};
+static std::unordered_map<const uint8_t*, KeptArray> sKeptArrays;
+static u32 sKeptUsed = 0, sKeptFrame = 0;
+static bool sKeptFull = false;
+
+static bool keep_arrays() noexcept {
+  static const bool on = [] {
+#if defined(__SWITCH__)
+    const bool wanted = kartpad_opt("keep_arrays", 0) != 0;
+#else
+    const char* text = std::getenv("AURORA_KEEP_ARRAYS");
+    const bool wanted = text != nullptr && text[0] == '1';
+#endif
+    std::printf("[arrays] unchanged vertex arrays stay on the GPU: %s\n", wanted ? "yes" : "no");
+    return wanted;
+  }();
+  return on;
+}
+
+// The kept copy of an array, if it still holds what the guest has.
+static bool find_kept(const uint8_t* data, u32 size, gfx::Range& range) noexcept {
+  const auto it = sKeptArrays.find(data);
+  if (it == sKeptArrays.end() || !it->second.done || it->second.size < size ||
+      !it->second.done->load(std::memory_order_acquire)) {
+    return false;
+  }
+  KeptArray& kept = it->second;
+  const uint64_t generation = gfx::presentation::guest_write_generation(data, kept.size);
+  if (generation == AURORA_GUEST_WRITE_UNTRACKED || generation != kept.generation) {
+    if (xxh3_hash_s(data, kept.size) != kept.hash) {
+      ++kept.changes;
+      kept.done.reset();
+      kept.streak = 0;
+      return false;
+    }
+    kept.generation = generation;
+  }
+  range = {gfx::kept_storage_offset(kept.offset), size};
+  return true;
+}
+
+// After an ordinary upload: counts how often the array came back unchanged, and keeps it from the fourth frame on.
+static void note_upload(const uint8_t* data, u32 size, HashType hash, uint64_t generation, gfx::Range range) noexcept {
+  if (range.size == 0) {
+    return;
+  }
+  KeptArray& kept = sKeptArrays[data];
+  if (sKeptFrame - kept.lastFrame > 600) {
+    kept.changes = 0; // another level may have put something else there
+  }
+  if (kept.done && (kept.size < size || (sKeptFrame - kept.lastFrame <= 1 && kept.streak++ > 240))) {
+    // (240 frames and still asked for here: the copy was never made)
+    kept.done.reset(); // a surface reaches further into it than any before
+    kept.streak = 0;
+  }
+  if (kept.done || kept.changes >= 4) {
+    kept.lastFrame = sKeptFrame;
+    return; // on its way, or changing all the time
+  }
+  if (kept.size == size && kept.hash == hash) {
+    kept.streak += kept.lastFrame != sKeptFrame;
+  } else {
+    kept.size = size;
+    kept.hash = hash;
+    kept.streak = 0;
+  }
+  kept.generation = generation;
+  kept.lastFrame = sKeptFrame;
+  if (kept.streak < 3) {
+    return;
+  }
+  const u32 room = AURORA_ALIGN(size, 256);
+  if (room > gfx::kept_storage_size() - sKeptUsed) {
+    sKeptFull = true; // emptied between two frames, when no draw of the running one refers to it
+    return;
+  }
+  kept.offset = sKeptUsed;
+  sKeptUsed += room;
+  kept.done = std::make_shared<std::atomic<bool>>(false);
+  gfx::keep_storage(range, kept.offset, kept.done);
+}
+
+void reset_array_uploads() noexcept {
+  sArrayUploads.clear();
+  ++sKeptFrame;
+  if (sKeptFull || sKeptArrays.size() > 16384) {
+    sKeptArrays.clear();
+    sKeptUsed = 0;
+    sKeptFull = false;
+  }
+  stats_frame();
+  // The material of the draws to come is found again at the next pipeline check.
+  sDrawCache.hasPipeline = sDrawCache.hasPipeline && sStats.current != nullptr;
+}
 
 static gfx::Range upload_array(const uint8_t* data, u32 size) noexcept {
   if (data == nullptr || size == 0) {
     return gfx::push_storage(data, size);
+  }
+  const bool keep = keep_arrays();
+  if (gfx::Range kept; keep && find_kept(data, size, kept)) {
+    sStats.arrayBytesKept += size;
+    return kept;
   }
   // Surfaces that share an array each ask for as much of it as their highest index needs, so a longer upload of the
   // same data serves the shorter ones too.
@@ -542,6 +741,10 @@ static gfx::Range upload_array(const uint8_t* data, u32 size) noexcept {
   // Shorter ones are never needed again unless the data changes back.
   std::erase_if(uploads, [size](const ArrayUpload& upload) { return upload.size <= size; });
   uploads.push_back({size, hash, range, generation});
+  sStats.arrayBytes += size;
+  if (keep) {
+    note_upload(data, size, hash, generation, range);
+  }
   return range;
 }
 
@@ -570,15 +773,39 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
                              cache.lineMode == lineMode && cache.targetLayoutKey == targetLayoutKey;
   if (!pipelineValid) {
     const bool hadPipeline = cache.hasPipeline;
+    const auto previousPipeline = cache.pipelineRef;
     const auto prevSampledTextures = cache.shaderInfo.sampledTextures;
     const auto prevSampledIndTextures = cache.shaderInfo.sampledIndTextures;
     populate_pipeline_config(cache.config, prim, fmt);
-    cache.shaderInfo = build_shader_info(cache.config.shaderConfig);
-    cache.pipelineRef = gfx::pipeline_ref(cache.config);
+    auto [known, isNew] = sKnownMaterials.try_emplace(xxh3_hash(cache.config));
+    KnownMaterial& material = known->second;
+    if (isNew) {
+      material.info = build_shader_info(cache.config.shaderConfig);
+      material.matrixUse = shader_matrix_use(cache.config.shaderConfig, material.info);
+      material.indexedMatrices = cache.config.shaderConfig.attrs[GX_VA_PNMTXIDX].attrType != GX_NONE;
+      material.statsKey = xxh3_hash(cache.config.shaderConfig);
+    }
+    cache.shaderInfo = material.info;
+    cache.matrixUse = material.matrixUse;
+    cache.indexedMatrices = material.indexedMatrices;
+    const auto builtEnd = material.built.begin() + material.builtCount;
+    if (const auto built = std::find_if(material.built.begin(), builtEnd,
+                                        [&](const auto& entry) { return entry.first == targetLayoutKey; });
+        built != builtEnd) {
+      cache.pipelineRef = built->second;
+    } else {
+      cache.pipelineRef = gfx::pipeline_ref(cache.config);
+      if (material.builtCount < material.built.size() && gfx::pipeline_ready(cache.pipelineRef)) {
+        material.built[material.builtCount++] = {targetLayoutKey, cache.pipelineRef};
+      }
+    }
     cache.targetLayoutKey = targetLayoutKey;
     cache.fmt = fmt;
     cache.lineMode = lineMode;
     cache.hasPipeline = true;
+    ++sStats.configs;
+    sStats.pipelines += cache.pipelineRef != previousPipeline;
+    stats_material(cache.config, cache.shaderInfo, material.statsKey);
     state.dirty = (state.dirty & ~DirtyPipeline) | DirtyUniform;
     if (!hadPipeline || prevSampledTextures != cache.shaderInfo.sampledTextures ||
         prevSampledIndTextures != cache.shaderInfo.sampledIndTextures) {
@@ -589,6 +816,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   const bool bindGroupsValid =
       (state.dirty & DirtyTextures) == 0 && cache.bindGeneration == texture::current_bind_generation();
   if (!bindGroupsValid) {
+    ++sStats.binds;
     const auto prevBindGroup = cache.bindGroups.textureBindGroup;
     resolve_sampled_textures(cache.shaderInfo);
     cache.bindGroups = build_bind_groups(cache.shaderInfo);
@@ -603,6 +831,12 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   const bool interpolate = frame_interpolation_active() && state.projType == GX_PERSPECTIVE;
   const bool indexedMatrices = state.vtxDesc[GX_VA_PNMTXIDX] != GX_NONE;
   bool uniformValid = (state.dirty & DirtyUniform) == 0 && cache.uniformRange.size != 0;
+  // A block holds only the matrices its draws needed so far.
+  u32 livePnMtx = cache.indexedMatrices ? 0x3ffu : 1u << std::min<u32>(state.currentPnMtx, MaxPnMtx - 1);
+  if (uniformValid && (cache.uniformPnMtx & livePnMtx) != livePnMtx) {
+    uniformValid = false;
+    livePnMtx |= cache.uniformPnMtx; // draws that take turns share the next block
+  }
   // A block holds one interpolated live matrix, so each live matrix gets its own block.
   if (interpolate && uniformValid && cache.interpRecorded && !indexedMatrices &&
       cache.interpCurrentMatrix != state.currentPnMtx) {
@@ -619,7 +853,11 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   if (!uniformValid) {
     const bool recordInterpolation = interpolate && vertices != nullptr;
     cache.uniformRange = recordInterpolation ? build_uniform(cache.shaderInfo, sInterpolationUniform)
-                                             : build_uniform(cache.shaderInfo);
+                                             : build_uniform(cache.shaderInfo, {.posTex = cache.matrixUse.posTex | livePnMtx,
+                                                                                .normal = cache.matrixUse.normal | livePnMtx});
+    cache.uniformPnMtx = recordInterpolation ? 0x3ffu : livePnMtx;
+    ++sStats.uniforms;
+    sStats.uniformBytes += cache.uniformRange.size;
     state.dirty &= ~DirtyUniform;
     cache.interpUniformBase = UINT32_MAX;
     cache.interpRecorded = false;
@@ -684,6 +922,11 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     instanceCount = vtxCount;
   }
   cache.lastDrawFmt = fmt;
+  ++sStats.draws;
+  if (sStats.current != nullptr) {
+    ++sStats.current->draws;
+    sStats.current->vertices += vtxCount;
+  }
   gfx::push_draw_command(DrawData{
       .pipeline = cache.pipelineRef,
       .textureBindGroup = cache.bindGroups.textureBindGroupHandle,
@@ -798,6 +1041,10 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
       extend_interpolation_draw(pn_mtx_usage(vertexData.data(), vtxCount, vtxSize).mask);
     }
     gfx::detail::increment_merged_draw_count();
+    ++sStats.merged;
+    if (sStats.current != nullptr) {
+      sStats.current->vertices += vtxCount;
+    }
     return;
   }
 
@@ -812,6 +1059,72 @@ static void handle_draw(u8 cmd, ByteReader& reader) noexcept {
     prim = GX_QUADS;
   }
   draw_prim(prim, fmt, reader.read<u16>(), reader);
+}
+
+// A display list joined ahead of time: what draw_prim does for each of its primitives, once for all of them.
+static void draw_mesh(const AuroraMesh& mesh) noexcept {
+  ZoneScoped;
+  const u32 vtxSize = g_gxState.lastVtxFmt == mesh.fmt ? g_gxState.lastVtxSize : calc_vtx_size(mesh.fmt);
+  if (vtxSize != mesh.vertexSize) {
+    process(mesh.list.data(), static_cast<u32>(mesh.list.size()));
+    return;
+  }
+  const size_t vtxBytes = mesh.vertices.size();
+  const size_t idxBytes = mesh.indices.size() * sizeof(u16);
+  if (g_gxState.cullMode == GX_CULL_ALL || !gfx::draw_space_available(vtxBytes, idxBytes + 0x30000)) {
+    return;
+  }
+  const auto vtxCount = static_cast<u16>(mesh.vertexCount);
+  const auto numIndices = static_cast<u32>(mesh.indices.size());
+  const bool cleanState = g_gxState.dirty == 0 && mesh.fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0;
+  auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
+  const bool canMerge =
+      lastDraw != nullptr && lastDraw->instanceCount == 1 && u32(lastDraw->vtxCount) + mesh.vertexCount <= 0xffff;
+  sStats.meshes += 1;
+  sStats.meshPrimitives += mesh.primitives;
+  const gfx::Range vertRange = gfx::push_verts(mesh.vertices.data(), vtxBytes, canMerge ? 0 : 4);
+  if (!canMerge) {
+    const gfx::Range idxRange =
+        gfx::push_indices(reinterpret_cast<const u8*>(mesh.indices.data()), idxBytes, 4);
+    push_gx_draw(GX_TRIANGLES, mesh.fmt, vtxCount, mesh.vertices.data(), vertRange, idxRange, numIndices);
+    return;
+  }
+  static ByteBuffer idxBuf;
+  const bool hadIndexRange = lastDraw->idxRange.size != 0;
+  if (lastDraw->indexCount == 0) {
+    lastDraw->indexCount = prepare_idx_buffer(idxBuf, GX_TRIANGLES, 0, lastDraw->vtxCount);
+  }
+  const size_t at = idxBuf.size();
+  idxBuf.append(mesh.indices.data(), idxBytes);
+  auto* const out = reinterpret_cast<u16*>(idxBuf.data() + at);
+  const u16 base = lastDraw->vtxCount;
+  for (u32 i = 0; i < numIndices; ++i) {
+    out[i] = static_cast<u16>(out[i] + base);
+  }
+  const gfx::Range idxRange = gfx::push_indices(idxBuf.data(), idxBuf.size(), hadIndexRange ? 0 : 4);
+  idxBuf.clear();
+  CHECK(lastDraw->vertRange.offset + lastDraw->vertRange.size == vertRange.offset,
+        "Non-consecutive vertex ranges for a mesh ({} < {})", lastDraw->vertRange.offset + lastDraw->vertRange.size,
+        vertRange.offset);
+  if (hadIndexRange) {
+    CHECK(lastDraw->idxRange.offset + lastDraw->idxRange.size == idxRange.offset,
+          "Non-consecutive index ranges for a mesh ({} < {})", lastDraw->idxRange.offset + lastDraw->idxRange.size,
+          idxRange.offset);
+    lastDraw->idxRange.size += idxRange.size;
+  } else {
+    lastDraw->idxRange = idxRange;
+  }
+  lastDraw->vertRange.size += vertRange.size;
+  lastDraw->vtxCount += vtxCount;
+  lastDraw->indexCount += numIndices;
+  if (sDrawCache.interpRecorded && frame_interpolation_active() && vtxCount != 0) {
+    extend_interpolation_draw(pn_mtx_usage(mesh.vertices.data(), vtxCount, vtxSize).mask);
+  }
+  gfx::detail::increment_merged_draw_count();
+  ++sStats.merged;
+  if (sStats.current != nullptr) {
+    sStats.current->vertices += vtxCount;
+  }
 }
 
 void handle_aurora(ByteReader& reader) noexcept {
@@ -1066,6 +1379,10 @@ void handle_aurora(ByteReader& reader) noexcept {
       const gfx::Range vertRange = gfx::push_verts(vertexData.data(), vertexData.size(), 4);
       push_gx_draw(prim, fmt, vtxCount, vertexData.data(), vertRange, idxRange, indexCount);
     }
+  } else if (subCmd == GX_AURORA_DRAW_MESH) {
+    auto* mesh = reinterpret_cast<AuroraMesh*>(reader.read<u64>());
+    draw_mesh(*mesh);
+    AuroraMeshRelease(mesh);
   } else if (subCmd == GX_AURORA_DEBUG_GROUP_PUSH) {
     auto label = reader.read_string();
     gfx::push_debug_group(std::move(label));

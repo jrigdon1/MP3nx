@@ -75,6 +75,14 @@ extern "C" void DCInvalidateRange_801a1600(uint32_t addr, uint32_t length)
 
 extern "C" void DCFlushRange_801a162c(uint32_t addr, uint32_t length)
 {
+#if defined(RECOMP_GAME_PRIME3)
+    // CMiiHelper draws a Mii's face, copies it from the frame buffer into its icon and then flushes the icon, which the
+    // processor never wrote (0x800F27E4, and once more in CTexture::UnLock; 0x800F3070 the same for the part of the screen it puts back afterwards). A flush over
+    // a copy counts as new contents here, the copy was dropped and the faces came out as noise.
+    if (const CpuContext* cpu = TryGetCpuContext(); cpu != nullptr && (cpu->lr == 0x800F27E8u || cpu->lr == 0x800F27F0u || cpu->lr == 0x800F3074u)) {
+        return;
+    }
+#endif
     DcRangeOp("DCFlushRange_801a162c", addr, length);
 }
 

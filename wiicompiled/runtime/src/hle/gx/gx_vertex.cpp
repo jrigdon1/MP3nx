@@ -46,6 +46,10 @@ VtxTablesForGet CurrentVtxTables() {
     if (!GxWorker::ShouldDefer()) {
         return {g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt};
     }
+#if defined(RECOMP_GAME_PRIME3)
+    GxWorker::Sync(PerfStats::WaitSite::GXGetVtx);
+    return {g_hleGxState.vtxDesc, g_hleGxState.vtxAttrFmt};
+#endif
     auto& shadow = GxVtxShadow::g_tracker;
     if (!shadow.Valid()) {
         GxWorker::Sync(PerfStats::WaitSite::GXGetVtx);

@@ -19,6 +19,7 @@ enum class Mode : int {
 
 struct Shared {
     std::atomic<bool> enabled{false};
+    std::atomic<bool> pointing{false}; // a Joy-Con points as the Wii Remote: the game turns by itself, as on the Wii
     std::atomic<float> turn{0.0f};  // radians per second, to the right
     std::atomic<float> raise{0.0f}; // radians per second, up
     std::atomic<int> mode{0};

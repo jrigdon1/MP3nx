@@ -24,6 +24,7 @@
 #include "game_build.h"
 #include "input_bindings.h"
 #include "lever_motion.h"
+#include "port_menu.h"
 #include "runtime_config.h"
 #include "stick_look.h"
 
@@ -180,6 +181,7 @@ struct PadInput {
     float lx = 0.0f, ly = 0.0f, rx = 0.0f, ry = 0.0f; // up is positive
     LeverMotion::Reading motion;
     bool handheld = false;
+    bool joyCons = false; // separate Joy-Cons, not a Pro Controller
 };
 
 struct PadSettings {
@@ -195,11 +197,29 @@ Controls FromPad(const PadInput& raw, const PadSettings& settings, State& s, flo
     using StickLook::Mode;
     PadInput in = raw;
     const bool handheldLayout = settings.buttons == 1 || (settings.buttons == 0 && in.handheld);
+    // The options screen (- and + together) takes the controller while it is open.
+    bool menuOwns = false;
+    // Separate Joy-Cons with their motion on: the user's own list (build 54), close to the Wii's buttons:
+    //   A fire, bomb        Y, L Morph Ball            D-pad left (held)   visor ring     flick the right one: ball jump
+    //   B, ZR jump, boost   R, D-pad down  missile     D-pad right (held)  Hypermode      flick / pull the left one: Grapple Lasso
+    //   ZL lock on, scan    -, +, the sticks pressed: as with a controller      X the pointer back to the middle
+    // Turning the right one points like the Wii Remote (build 57): the reticle goes where it points and the game itself turns the
+    // view when it nears an edge. There is no sensor bar, so the middle is where the player says it is.
+    const bool joyLayout = !handheldLayout && settings.buttons == 0 && in.joyCons && PortMenu::Get().motion != 0;
+    in.down = PortMenu::Update(raw.down, raw.lx, raw.ly, handheldLayout ? 0 : joyLayout ? 1 : 2,
+                               {kMinus, kPlus, kA, kB, kUp, kDown, kLeft, kRight}, dt, menuOwns);
+    if (menuOwns) {
+        in = {};
+        in.handheld = raw.handheld;
+        in.joyCons = raw.joyCons;
+    } else if (in.motion.kind == LeverMotion::Kind::Remote && PortMenu::Get().motion == 0) {
+        in.motion = {}; // separate Joy-Cons, buttons only
+    }
     // Handheld layout: the right stick held in moves the remote and not the view, until it is back in the middle.
     float stickPush = 0.0f, stickTwist = 0.0f;
     static bool stickMoves = false;
     const bool rightIn = handheldLayout && (in.down & kRightPress) != 0, bothIn = rightIn && (in.down & kLeftPress) != 0;
-    stickMoves = rightIn || (stickMoves && std::hypot(raw.rx, raw.ry) > 0.2f);
+    stickMoves = rightIn || (stickMoves && std::hypot(in.rx, in.ry) > 0.2f);
     if (stickMoves) {
         if (rightIn && !bothIn) {
             // One direction at a time, so that a push does not twist.
@@ -211,27 +231,58 @@ Controls FromPad(const PadInput& raw, const PadSettings& settings, State& s, flo
     static float aimX = 0.0f, aimY = 0.0f;
     const auto held = [&in](uint32_t mask) { return (in.down & mask) != 0; };
     const Mode mode = StickLook::Current();
+    // Turning the right Joy-Con aims, on top of the stick: the view on foot, the pointer in menus and while locked on. Not while
+    // a lever is held, where its movement is the lever's.
+    static LeverMotion::Aim aimer;
+    LeverMotion::Aim::Output point = aimer.Update(joyLayout ? in.motion : LeverMotion::Reading{}, dt);
+    {
+        const float speed = StickLook::g.lever ? 0.0f : PortMenu::Get().aim / 100.0f;
+        point.right *= speed;
+        point.up *= speed;
+        static float sign = 0.0f;
+        if (joyLayout && aimer.Sign() != sign) std::printf("[motion] aiming with the right Joy-Con, sign %+.0f\n", sign = aimer.Sign());
+    }
+    constexpr float kPointPerRadian = 3.4f; // the pointer crosses half the picture in ~17 degrees
 
     Controls c;
     c.stickX = in.lx;
     c.stickY = in.ly;
     // Small movements turn slowly, full ones fast.
     const auto curve = [](float v) { return v * (0.35f + 0.65f * std::fabs(v)); };
-    StickLook::g.turn = mode == Mode::Look ? curve(in.rx) * 2.8f * settings.speed : 0.0f;
-    StickLook::g.raise = mode == Mode::Look ? curve(in.ry) * 1.9f * settings.speed * settings.upDown : 0.0f;
+    const bool pointing = joyLayout && in.motion.kind == LeverMotion::Kind::Remote && PortMenu::Get().aim > 0;
+    if (pointing != StickLook::g.pointing.load()) std::printf("[motion] pointing as on the Wii: %d\n", pointing);
+    StickLook::g.pointing = pointing;
+    StickLook::g.turn = mode == Mode::Look ? curve(in.rx) * 2.8f * settings.speed + point.right * 1.3f : 0.0f;
+    StickLook::g.raise = mode == Mode::Look ? curve(in.ry) * 1.9f * settings.speed * settings.upDown + point.up * 2.6f : 0.0f; // (the game side halves it)
 
-    if (mode == Mode::Pointer) {
+    if (pointing) {
+        // One pointer for everything. The right stick pushes it aside for as long as it is held, which turns at the edges; in
+        // menus and the falling fight it moves it.
+        static float pushX = 0.0f, pushY = 0.0f;
+        const bool free = mode == Mode::Pointer || mode == Mode::Falling;
+        const float x = mode == Mode::Pointer ? std::clamp(in.rx + in.lx, -1.0f, 1.0f) : mode == Mode::Falling ? in.rx : 0.0f;
+        const float y = mode == Mode::Pointer ? std::clamp(in.ry + in.ly, -1.0f, 1.0f) : mode == Mode::Falling ? in.ry * settings.upDown : 0.0f;
+        s.cursorX = std::clamp(s.cursorX + (x * kPointerSpeed + point.right * kPointPerRadian) * dt, -1.0f, 1.0f);
+        s.cursorY = std::clamp(s.cursorY - (y * kPointerSpeed * 1.4f + point.up * kPointPerRadian * 1.6f) * dt, -1.0f, 1.0f);
+        if (held(kX)) s.cursorX = s.cursorY = 0.0f;
+        const float ease = 1.0f - std::exp(-14.0f * dt);
+        pushX += ((free ? 0.0f : in.rx * settings.speed) - pushX) * ease;
+        pushY += ((free ? 0.0f : -in.ry * settings.speed * settings.upDown) - pushY) * ease;
+        c.pointerX = std::clamp(s.cursorX + pushX, -0.95f, 0.95f);
+        c.pointerY = std::clamp(s.cursorY + pushY, -0.95f, 0.95f);
+        aimX = aimY = 0.0f;
+    } else if (mode == Mode::Pointer) {
         // A cursor that stays where it was left. Both sticks move it.
         const float x = std::clamp(in.rx + in.lx, -1.0f, 1.0f), y = std::clamp(in.ry + in.ly, -1.0f, 1.0f);
-        s.cursorX = std::clamp(s.cursorX + x * kPointerSpeed * dt, -1.0f, 1.0f);
-        s.cursorY = std::clamp(s.cursorY - y * kPointerSpeed * 1.4f * dt, -1.0f, 1.0f);
+        s.cursorX = std::clamp(s.cursorX + x * kPointerSpeed * dt + point.right * kPointPerRadian * dt, -1.0f, 1.0f);
+        s.cursorY = std::clamp(s.cursorY - y * kPointerSpeed * 1.4f * dt - point.up * kPointPerRadian * 1.6f * dt, -1.0f, 1.0f);
         c.pointerX = s.cursorX;
         c.pointerY = s.cursorY;
         aimX = aimY = 0.0f;
     } else if (mode == Mode::Falling) {
         // Only the right stick aims (the left one dodges), up and down as the player set it for looking.
-        s.cursorX = std::clamp(s.cursorX + in.rx * kPointerSpeed * settings.speed * dt, -1.0f, 1.0f);
-        s.cursorY = std::clamp(s.cursorY - in.ry * settings.upDown * kPointerSpeed * 1.4f * settings.speed * dt, -1.0f, 1.0f);
+        s.cursorX = std::clamp(s.cursorX + in.rx * kPointerSpeed * settings.speed * dt + point.right * kPointPerRadian * dt, -1.0f, 1.0f);
+        s.cursorY = std::clamp(s.cursorY - in.ry * settings.upDown * kPointerSpeed * 1.4f * settings.speed * dt - point.up * kPointPerRadian * 1.6f * dt, -1.0f, 1.0f);
         c.pointerX = s.cursorX;
         c.pointerY = s.cursorY;
         aimX = aimY = 0.0f;
@@ -243,9 +294,17 @@ Controls FromPad(const PadInput& raw, const PadSettings& settings, State& s, flo
         const float upDown = mode == Mode::Locked ? settings.upDown : 1.0f;
         aimX += (in.rx * reach - aimX) * ease;
         aimY += (-in.ry * upDown * reach - aimY) * ease;
-        if (reach == 0.0f) aimX = aimY = 0.0f;
-        c.pointerX = aimX;
-        c.pointerY = aimY;
+        // By turning the Joy-Con the pointer stays where it is put, and comes back to the middle by itself in a few seconds.
+        static float pointX = 0.0f, pointY = 0.0f;
+        if (reach == 0.0f) {
+            aimX = aimY = pointX = pointY = 0.0f;
+        } else {
+            const float back = std::exp(-0.35f * dt);
+            pointX = std::clamp((pointX + point.right * kPointPerRadian * dt) * back, -0.7f, 0.7f);
+            pointY = std::clamp((pointY - point.up * kPointPerRadian * 1.6f * dt) * back, -0.7f, 0.7f);
+        }
+        c.pointerX = std::clamp(aimX + pointX, -0.8f, 0.8f);
+        c.pointerY = std::clamp(aimY + pointY, -0.8f, 0.8f);
         s.cursorX = s.cursorY = 0.0f;
     }
 
@@ -256,7 +315,7 @@ Controls FromPad(const PadInput& raw, const PadSettings& settings, State& s, flo
     const auto set = [&b](bool on, uint16_t bit) {
         if (on) b |= bit;
     };
-    set(held(kA | kZR), Button::A);
+    set(held(joyLayout ? kA : kA | kZR), Button::A);
     // L: Grapple Lasso, throw and again to yank, while Samus walks or is locked on; else as B. What it means is settled
     // when it is pressed.
     static uint32_t lastDown = 0;
@@ -264,27 +323,33 @@ Controls FromPad(const PadInput& raw, const PadSettings& settings, State& s, flo
     const uint32_t pressedNow = in.down & ~lastDown;
     lastDown = in.down;
     const bool onFoot = mode == Mode::Look || mode == Mode::Locked;
-    if ((pressedNow & kL) != 0) lassoL = onFoot;
+    if ((pressedNow & kL) != 0) lassoL = onFoot && !joyLayout;
     const uint32_t lassoStick = handheldLayout ? kLeftPress : kRightPress; // the stick keeps doing it as well
-    if (onFoot && (pressedNow & (kL | lassoStick)) != 0 && !(held(kLeftPress) && held(kRightPress)))
+    if (onFoot && (pressedNow & (joyLayout ? lassoStick : kL | lassoStick)) != 0 && !(held(kLeftPress) && held(kRightPress)))
         StickLook::g.lasso = StickLook::NowMs();
     StickLook::g.pull = onFoot ? std::clamp((-in.ly - 0.3f) / 0.4f, 0.0f, 1.0f) : 0.0f;
-    set(held(kB) || (held(kL) && !lassoL), Button::B);
+    set(held(joyLayout ? kB | kZR : kB) || (held(kL) && !lassoL && !joyLayout), Button::B);
     set(held(kR), Button::Down);
     set(held(kMinus), Button::One);
     set(held(kLeftPress) && !home && !handheldLayout, Button::Two);
     const bool atLever = mode != Mode::Falling && (StickLook::g.hand || StickLook::g.lever);
-    if (handheldLayout) {
+    if (handheldLayout || joyLayout) {
         // A direction already held when the hand goes to or leaves a lever does not change its meaning.
         static uint32_t leverKeys = 0, plainKeys = 0;
         const uint32_t dpad = in.down & (kUp | kDown | kLeft | kRight);
         leverKeys = (leverKeys & dpad) | (atLever ? dpad & ~plainKeys : 0);
         plainKeys = dpad & ~leverKeys;
-        set((plainKeys & kUp) != 0, Button::One);
-        set((plainKeys & kDown) != 0, Button::Two);
+        set((plainKeys & kUp) != 0 && handheldLayout, Button::One);
+        set((plainKeys & kDown) != 0, handheldLayout ? Button::Two : Button::Down);
         set((plainKeys & kLeft) != 0, Button::Minus);
         set((plainKeys & kRight) != 0, Button::Plus);
-        set(held(kPlus), Button::Home);
+        if (joyLayout) {
+            if (!pointing) set(held(kX) && !ball, Button::Minus);
+            set(held(kPlus), Button::Plus);
+            set(home, Button::Home);
+        } else {
+            set(held(kPlus), Button::Home);
+        }
         leverPad = leverKeys;
     } else {
         set(held(kX) && !ball, Button::Minus);
@@ -294,7 +359,7 @@ Controls FromPad(const PadInput& raw, const PadSettings& settings, State& s, flo
     }
     c.buttons = b;
     c.z = held(kZL);
-    c.c = held(kY);
+    c.c = held(joyLayout ? kY | kL : kY);
     c.shakeRemote = held(kX) && (ball || handheldLayout);
     // On foot the stick works the lasso itself (above); elsewhere it shakes the Nunchuk.
     c.shakeNunchuk = !onFoot && (handheldLayout ? held(kLeftPress) : held(kRightPress) && !home);
@@ -348,6 +413,12 @@ Controls FromPad(const PadInput& raw, const PadSettings& settings, State& s, flo
         lastTwist = turned;
     }
 
+    static const bool pointTrace = std::getenv("PRIME_POINT_TRACE") != nullptr; // test aid
+    static float traceTime = 0.0f;
+    if (pointTrace && (traceTime += dt) > 0.2f) {
+        traceTime = 0.0f;
+        std::printf("[point] mode %d pointer %+.2f %+.2f\n", static_cast<int>(mode), c.pointerX, c.pointerY);
+    }
     if (settings.trace) {
         static uint32_t last = 0;
         static Mode lastMode = Mode::Pointer;
@@ -441,6 +512,25 @@ bool PadScript(PadInput& in) {
         const float y = -0.5f - thrust * 0.866f, z = -0.866f + thrust * 0.5f;
         in.motion = {LeverMotion::Kind::Remote, -z * std::sin(turn), y, z * std::cos(turn), spin};
     }
+    // PRIME_TURN_SCRIPT="from to right up;...": that Joy-Con turns so many degrees a second to the right and upwards.
+    static const auto turns = [] {
+        std::vector<std::array<float, 4>> v;
+        const char* p = std::getenv("PRIME_TURN_SCRIPT");
+        std::array<float, 4> a{};
+        int used = 0;
+        while (p != nullptr && std::sscanf(p, "%f %f %f %f%n", &a[0], &a[1], &a[2], &a[3], &used) == 4) {
+            v.push_back(a);
+            p += used;
+            if (*p == ';') ++p;
+        }
+        return v;
+    }();
+    for (const auto& a : turns) {
+        if (t < a[0] || t >= a[1]) continue;
+        in.motion.wx = a[3] / 360.0f; // held at 30 degrees: up is (0, 0.5, 0.866) in its frame
+        in.motion.wy = -a[2] / 360.0f * 0.5f;
+        in.motion.wz = -a[2] / 360.0f * 0.866f;
+    }
     bool playing = !fromHand;
     for (const Line& l : lines)
         if (t >= l.from && t < l.to) {
@@ -450,6 +540,7 @@ bool PadScript(PadInput& in) {
             playing = true;
         }
     in.handheld = std::getenv("PRIME_PAD_HANDHELD") != nullptr;
+    in.joyCons = in.motion.kind == LeverMotion::Kind::Remote;
     return playing;
 }
 
@@ -526,7 +617,7 @@ LeverMotion::Reading ReadMotion(SwitchPad& p) {
         std::printf("[motion] first reading %+.2f %+.2f %+.2f\n", a.x, a.y, a.z);
     }
     const HidVector& w = state.angular_velocity;
-    LeverMotion::Reading r{source->kind, a.x, a.y, a.z, std::sqrt(w.x * w.x + w.y * w.y + w.z * w.z)};
+    LeverMotion::Reading r{source->kind, a.x, a.y, a.z, std::sqrt(w.x * w.x + w.y * w.y + w.z * w.z), w.x, w.y, w.z};
     HidSixAxisSensorState left{};
     if (p.sensorCount == 2 && hidGetSixAxisSensorStates(p.sensors[0], &left, 1) != 0 &&
         (left.attributes & HidSixAxisSensorAttribute_IsConnected) != 0) {
@@ -557,6 +648,7 @@ Controls SampleSwitch(State& s, float dt) {
     ReadStick(padGetStickPos(&p.pad, 1), in.rx, in.ry);
     in.motion = ReadMotion(p);
     in.handheld = padIsHandheld(&p.pad);
+    in.joyCons = !in.handheld && (padGetStyleSet(&p.pad) & (HidNpadStyleTag_NpadJoyDual | HidNpadStyleTag_NpadJoyRight)) != 0;
     return FromPad(in, settings, s, dt);
 }
 

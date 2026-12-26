@@ -10,6 +10,9 @@
 #include "../../gx/texture.hpp"
 #include "../vi/vi_internal.hpp"
 
+#include <cstdio>
+#include <cstdlib>
+#include <utility>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -159,7 +162,36 @@ void copy_disp(GXBool clear, u32 copyControl) noexcept {
 
 void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
   const auto rect = map_logical_scissor(g_gxState.texCopySrc);
-  const auto [dstWidth, dstHeight] = scale_copy_dst(g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight);
+  auto [dstWidth, dstHeight] = scale_copy_dst(g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight);
+  // Glow: the game shrinks the whole screen to half its width and height, then blurs it by drawing it over itself a few
+  // texels apart and copying the result back into the same texture. Kept larger than the console's, the shifted
+  // pictures no longer run into each other and everything bright (fire, smoke, clouds, shots in Prime 3) splits
+  // into stripes. So a texture that starts as such a shrunken screen keeps the console's size, and so do the copies
+  // that follow into it. Other copies of that size (the game also saves the corner it blurs in) stay sharp.
+  // AURORA_LARGE_GLOW=1: as before.
+  bool glow = false;
+  {
+    static const bool large = std::getenv("AURORA_LARGE_GLOW") != nullptr;
+    static absl::flat_hash_map<const void*, Vec2<uint32_t>> shrunken;
+    const Vec2<uint32_t> size{g_gxState.texCopyDstWidth, g_gxState.texCopyDstHeight};
+    const u32 screenWidth = logical_fb_size().x; // the picture can be lower than the frame buffer (448 lines)
+    const auto& from = g_gxState.texCopySrc;
+    if (from.x == 0 && from.y == 0 && static_cast<u32>(from.width) == screenWidth &&
+        size.x * 2 == screenWidth && size.y * 2 == static_cast<u32>(from.height)) {
+      static bool logged = false;
+      if (shrunken.try_emplace(dest, size).second && !std::exchange(logged, true)) {
+        std::printf("[glow] %ux%u of %dx%d kept at the console's size: %s\n", size.x, size.y, from.width, from.height,
+                    large ? "no" : "yes");
+      }
+    } else if (const auto it = shrunken.find(dest); it != shrunken.end() && it->second != size) {
+      shrunken.erase(it);
+    }
+    glow = !large && !is_depth_format(g_gxState.texCopyFmt) && shrunken.contains(dest);
+    if (glow) {
+      dstWidth = size.x;
+      dstHeight = size.y;
+    }
+  }
   const auto texCopyFmt = g_gxState.texCopyFmt;
   const auto copy = texture::resolve_copy_texture({
       .dest = dest,
@@ -176,6 +208,21 @@ void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
   const auto clearAlpha = clear && g_gxState.alphaUpdate && efb_has_alpha(g_gxState.pixelFmt);
   const auto clearDepth = clear && g_gxState.depthUpdate;
   const auto src = g_gxState.texCopySrc;
+  // A texture is a whole number of tiles wide, so a game rounds it up and leaves the last columns unused (Prime 3:
+  // 246 pixels into a 248 wide texture). The console copies pixel for pixel. Stretching the source over the whole
+  // texture moved the picture a little with every copy, and effects that copy the screen and draw it back for each
+  // puff (smoke, flames, shots) fell apart into stripes. So read the padding too, at the same scale.
+  // AURORA_STRETCH_COPIES=1: as before.
+  static const bool stretch = std::getenv("AURORA_STRETCH_COPIES") != nullptr;
+  const u32 factor = (copyControl & 0x200u) != 0 ? 2 : 1; // half-size copy
+  const auto padded = [&](u32 texels, int32_t pixels) {
+    const int64_t extra = static_cast<int64_t>(texels) * factor - pixels;
+    return extra >= 0 && extra < 8 * static_cast<int64_t>(factor);
+  };
+  Vec2<uint32_t> sampleSize{0, 0};
+  if (!stretch && !glow && padded(g_gxState.texCopyDstWidth, src.width) && padded(g_gxState.texCopyDstHeight, src.height)) {
+    sampleSize = {dstWidth * factor, dstHeight * factor};
+  }
   const auto [fbWidth, fbHeight] = logical_fb_size();
   const bool smallCopy = static_cast<u64>(std::max(src.width, 0)) * std::max(src.height, 0) * SmallCopyAreaDivisor <=
                          static_cast<u64>(fbWidth) * fbHeight;
@@ -189,6 +236,7 @@ void copy_tex(const void* dest, GXBool clear, u32 copyControl) noexcept {
                              .clampTop = (copyControl & GX_CLAMP_TOP) != 0,
                              .clampBottom = (copyControl & GX_CLAMP_BOTTOM) != 0,
                              .persistent = persistent,
+                             .sampleSize = sampleSize,
                          });
 }
 } // namespace aurora::gx

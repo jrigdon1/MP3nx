@@ -29,9 +29,15 @@ const uint32_t kAIDmaCallbackAddr = MKW_GADDR(80386480);
 // Max completed 3 ms DMA blocks delivered per tick. Draining several at once catches up
 // backlog from a long frame without letting a large stall spiral into an unbounded loop.
 // 4 (12 ms) per poll fell behind on the Switch when a 33 ms frame left no idle polls: the backlog passed
-// kMaxCatchUp, the surplus was dropped and the output ran dry (choppy sound in fights, build 36). 12 lets the
-// frame-end poll make up a whole 30 fps frame.
-constexpr int kMaxBlocksPerTick = 12;
+// kMaxCatchUp, the surplus was dropped and the output ran dry (choppy sound in fights, build 36). 12 let the
+// frame-end poll make up a whole 30 fps frame, but a slow frame has only that one poll: below 28 fps (36 ms) every
+// frame still fell short and the sound cut out (build 49, Steam Bot fight). 34 is all of kMaxCatchUp.
+#if defined(__SWITCH__)
+extern "C" int kartpad_opt(const char* key, int fallback);
+const int kMaxBlocksPerTick = kartpad_opt("audio_blocks", 34); // test aid: 12 is the old limit
+#else
+constexpr int kMaxBlocksPerTick = 34;
+#endif
 // Backlog (in blocks) tolerated before a catch-up block waits on an in-flight mix.
 constexpr double kMaxDeferredBlocks = 2.0;
 // Most wall-clock time the AI catches up after a host stall or debugger pause. It bounds each

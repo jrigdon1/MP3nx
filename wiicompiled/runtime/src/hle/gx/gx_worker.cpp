@@ -246,6 +246,7 @@ void WorkerMain() {
     for (;;) {
         uint64_t head = g_head.load(std::memory_order_acquire);
         if (head == tail) {
+            AuroraPublishMeshes(); // nothing more to come for now: ready-made meshes may still be waiting for company
             const auto spinUntil = std::chrono::steady_clock::now() + kIdleSpin;
             while (head == tail) {
                 for (int spin = 0; spin < 64 && head == tail; ++spin) {

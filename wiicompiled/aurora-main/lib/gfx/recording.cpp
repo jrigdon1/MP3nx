@@ -277,6 +277,7 @@ FrameOp capture_frame_op(FramePacket& frame, FrameOpType type, uint32_t index) {
           type == FrameOpType::Readback && index < frame.readbackTasks.size() ? &frame.readbackTasks[index] : nullptr,
       .highWater = current_high_water(frame),
   };
+  op.keptCopies = std::exchange(frame.keptCopies, {});
   op.textureUploads.reserve(op.highWater.textureUploadCount);
   for (size_t i = 0; i < op.highWater.textureUploadCount; ++i) {
     op.textureUploads.push_back(&frame.textureUploads[i]);
@@ -892,7 +893,12 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
   auto& prevPass = current_render_passes()[g_recorder.currentRenderPass];
   prevPass.requireReadyPipelines |= options.persistent;
   prevPass.resolveTarget = std::move(texture);
-  prevPass.resolveRect = rect;
+  ClipRect sampled = rect;
+  if (options.sampleSize.x != 0 && options.sampleSize.y != 0) {
+    sampled.width = static_cast<int32_t>(options.sampleSize.x);
+    sampled.height = static_cast<int32_t>(options.sampleSize.y);
+  }
+  prevPass.resolveRect = sampled;
   prevPass.resolveFormat = resolveFormat;
   prevPass.resolveSourceFormat = sourceFormat;
   const auto srcW = static_cast<float>(prevPass.colorAttachments[SceneColorAttachmentIndex].size.width);
@@ -905,7 +911,7 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
   const float clampBottomPixels = options.clampBottom ? static_cast<float>(rect.y + rect.height) : srcH;
   const tex_copy_conv::Uniforms uniforms{
       .offset = {static_cast<float>(rect.x) / srcW, static_cast<float>(rect.y) / srcH},
-      .scale = {static_cast<float>(rect.width) / srcW, static_cast<float>(rect.height) / srcH},
+      .scale = {static_cast<float>(sampled.width) / srcW, static_cast<float>(sampled.height) / srcH},
       .copyFilter = {static_cast<float>(filter[0]), static_cast<float>(filter[1]), static_cast<float>(filter[2]),
                      prevPass.resolveCopyFilterActive ? 1.f : 0.f},
       .flags = {gx::efb_has_alpha(sourceFormat) ? 0.f : 1.f, std::max(options.copyFilterRowStride, 1.f),
@@ -1325,7 +1331,10 @@ std::pair<std::span<uint8_t>, Range> map_uniform(size_t length) {
     return {};
   }
   auto& uniforms = current_frame_packet().uniforms;
-  const auto range = map(uniforms, length, resources().limits.minUniformBufferOffsetAlignment);
+  // Not cleared: the caller overwrites it, and nothing reads past what it wrote.
+  Range range = map(uniforms, 0, resources().limits.minUniformBufferOffsetAlignment);
+  uniforms.append_uninitialized(length);
+  range.size = static_cast<uint32_t>(length);
   return {std::span{uniforms.data() + range.offset, range.size}, range};
 }
 
@@ -1377,6 +1386,19 @@ Range push_storage(const uint8_t* data, size_t length) {
   }
   return push(current_frame_packet().storage, data, length, resources().limits.minStorageBufferOffsetAlignment);
 }
+
+void keep_storage(Range range, uint32_t destination, std::shared_ptr<std::atomic<bool>> done) {
+  if (!check_recording("keep_storage")) {
+    return;
+  }
+  current_frame_packet().keptCopies.push_back({range.offset, destination, range.size, std::move(done)});
+}
+
+uint32_t kept_storage_offset(uint32_t destination) noexcept {
+  return static_cast<uint32_t>(StorageBufferSize) + destination;
+}
+
+uint32_t kept_storage_size() noexcept { return static_cast<uint32_t>(KeptStorageSize); }
 
 Range push_texture_data(const uint8_t* data, u32 bytesPerRow, u32 rowsPerImage) {
   // For CopyBufferToTexture, we need an alignment of 256 per row (see Dawn kTextureBytesPerRowAlignment)

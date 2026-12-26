@@ -1,9 +1,13 @@
 // Start-up for Prime 3 on the Switch. The heap split (__libnx_initheap) follows KartPadNX's main_switch.cpp (GPL-3.0):
 // a homebrew loader hands over nearly all memory as heap, which would leave none for guest RAM and the GPU.
+#include "../../wiicompiled/runtime/include/mii_convert.h"
+#include <filesystem>
+#include <vector>
 #include "log_switch.h"
 #include "prof_switch.h"
 
 void PauseWatchStart();                                  // pause_switch.cpp
+void DrawProfileFinish();                                // the same
 extern "C" void prime_switch_watch_me(const char* name);
 
 #include <switch.h>
@@ -151,6 +155,7 @@ void StatusThread() {
             } else {
                 g_clock.End();
                 std::printf("[switch] closed from the HOME menu\n");
+                DrawProfileFinish();
                 std::fflush(nullptr);
                 prime_switch_flush_shader_cache(); // shaders built since the disc was last quiet (shaders.cpp)
                 std::printf("[switch] shader cache written\n");
@@ -248,6 +253,57 @@ static int Stop(const char* text) {
     return 0;
 }
 
+// The console's own Miis for the Mii screen and the save slots: written as the Wii's file each time the game starts, before
+// it is read. A file somebody put there from a Wii stays (it lacks our mark). perf.cfg `miis 0` leaves all as it is.
+static void WriteMiis() {
+    if (kartpad_opt("miis", 1) == 0) return;
+    static_assert(sizeof(MiiCharInfo) == sizeof(MiiConvert::CharInfo));
+    const std::string folder = "sdmc:/switch/prime3/UserData/NAND/shared2/menu/FaceLib", path = folder + "/RFL_DB.dat";
+    if (FILE* old = std::fopen(path.c_str(), "rb")) {
+        char mark[sizeof MiiConvert::kMark] = {};
+        const bool ours = std::fseek(old, 0x1F1C8, SEEK_SET) == 0 && std::fread(mark, 1, sizeof mark, old) == sizeof mark &&
+                          std::memcmp(mark, MiiConvert::kMark, sizeof mark) == 0;
+        std::fclose(old);
+        if (!ours) {
+            std::printf("[mii] RFL_DB.dat is not ours, kept\n");
+            return;
+        }
+    }
+    Result rc = miiInitialize(MiiServiceType_User);
+    if (R_FAILED(rc)) {
+        std::printf("[mii] service: 0x%x\n", rc);
+        return;
+    }
+    std::vector<MiiConvert::CharInfo> miis(MiiConvert::kMost);
+    s32 count = 0;
+    MiiDatabase database{};
+    rc = miiOpenDatabase(&database, MiiSpecialKeyCode_Normal);
+    if (R_SUCCEEDED(rc)) {
+        rc = miiDatabaseGet1(&database, MiiSourceFlag_Database, reinterpret_cast<MiiCharInfo*>(miis.data()), MiiConvert::kMost, &count);
+        miiDatabaseClose(&database);
+    }
+    miiExit();
+    std::printf("[mii] %d on this console, 0x%x\n", static_cast<int>(count), rc);
+    for (int i = 0; i < std::min<int>(count, 8); ++i) { // the parts by number, no name: which ones the Wii lacks
+        const MiiConvert::CharInfo& m = miis[i];
+        std::printf("[mii] %d: girl %d face %d skin %d lines %d/%d hair %d colour %d eyes %d colour %d brows %d nose %d mouth %d colour %d beard %d/%d glasses %d\n",
+                    i, m.girl, m.face, m.skin, m.wrinkles, m.makeup, m.hair, m.hairColor, m.eye, m.eyeColor, m.brow, m.nose, m.mouth, m.mouthColor,
+                    m.beard, m.mustache, m.glasses);
+    }
+    if (R_FAILED(rc)) return; // the last file, if there is one, stays
+    const std::vector<uint8_t> file = MiiConvert::Database(miis.data(), std::clamp<int>(count, 0, MiiConvert::kMost));
+    std::error_code ec;
+    std::filesystem::create_directories(folder, ec);
+    if (FILE* f = std::fopen(path.c_str(), "wb")) {
+        const bool whole = std::fwrite(file.data(), 1, file.size(), f) == file.size();
+        std::fclose(f);
+        if (!whole) std::remove(path.c_str());
+        std::printf("[mii] file %s\n", whole ? "written" : "not written, card full?");
+    } else {
+        std::printf("[mii] cannot write %s\n", path.c_str());
+    }
+}
+
 int main(int, char**) {
     kartpad_sync_clang_tls();
     const AppletType type = appletGetAppletType();
@@ -270,7 +326,7 @@ int main(int, char**) {
     if (!LogOpen("sdmc:/switch/prime3/log.txt")) {
         return Stop("Cannot write sd:/switch/prime3/log.txt.");
     }
-    std::printf("[switch] started, build 44, program at %p, heap %p..%p (%zu MiB)\n", static_cast<void*>(_start), static_cast<void*>(fake_heap_start), static_cast<void*>(fake_heap_end),
+    std::printf("[switch] started, build 58, program at %p, heap %p..%p (%zu MiB)\n", static_cast<void*>(_start), static_cast<void*>(fake_heap_start), static_cast<void*>(fake_heap_end),
                 static_cast<size_t>(fake_heap_end - fake_heap_start) >> 20);
     std::printf("[sd] %s\n", way.c_str());
     std::cout.clear();
@@ -282,6 +338,7 @@ int main(int, char**) {
     setenv("SDL_AUDIO_DRIVER", "dummy", 1);
     setenv("MKW_PERF_STATS", "1", 1);
     prime_switch_heap_cache_start(kartpad_opt("heap_cache", 1));
+    WriteMiis();
     GxWorker::g_overlapFrames = kartpad_opt("gx_overlap", 1) != 0; // the next frame may start while the last is drawn
     if (kartpad_opt("autopilot", 0) != 0) { // test: plays by itself
         setenv("PRIME_AUTOPILOT", "0,-0.28;0.6,-0.28;-0.5,-0.28", 0);

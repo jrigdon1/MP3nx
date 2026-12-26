@@ -90,7 +90,7 @@ namespace {
 class EvenFrames {
 public:
     // Retraces the frame that is about to end needed by itself; returns how many it should get.
-    uint32_t Next(uint32_t needed) {
+    uint32_t Next(uint32_t needed, double workMs) {
         static const bool on = [] {
 #if defined(__SWITCH__)
             return kartpad_opt("steady", 1) != 0;
@@ -104,6 +104,10 @@ public:
         if (always) return 2;
 #endif
         if (needed > 8) return m_steady ? 2 : 0; // loading or a pause
+        ++m_pictures;
+        m_work += workMs;
+        if (needed > (m_steady ? 2u : 1u)) ++m_missed;
+        if (m_pictures == 600) Report();
 #if defined(__SWITCH__)
         static const int mode = kartpad_opt("steady", 1);
         if (mode == 2 && prime_switch_handheld()) return 2;
@@ -116,6 +120,24 @@ public:
 #endif
         ++m_frames;
         ++m_sinceChange;
+#if defined(__SWITCH__)
+        // A test of 60 at the system's own speed (`steady 3`): a picture at 30 holds two game steps, one at 60 a single one and
+        // about 0.65 of the work, so what it needed at 30 says little by itself. Tries come back after 10 s at most.
+        if (mode == 3) {
+            if (m_steady ? workMs * 0.65 > 14.5 : needed > 1) ++m_late;
+            if (!m_steady && m_frames >= 60) {
+                if (m_late >= 12) {
+                    m_wait = m_sinceChange <= 180 ? std::min(m_wait * 2, 300u) : 60u;
+                    Change(true);
+                }
+                m_frames = m_late = 0;
+            } else if (m_steady && m_frames >= m_wait) {
+                if (m_late * 10 <= m_frames) Change(false);
+                m_frames = m_late = 0;
+            }
+            return m_steady ? 2 : 0;
+        }
+#endif
         if (needed > 1) ++m_late;
 #if defined(__SWITCH__)
         else if (m_steady && prime_switch_gpu_ms() > 14.5f) ++m_late; // the GPU would not keep up
@@ -134,20 +156,63 @@ public:
     }
 
 private:
+    void Report() {
+        if (m_pictures != 0 && m_lines++ < 400)
+            std::printf("[pace] %s: %u pictures, game work %.1f ms each, %u too late\n", m_steady ? "30" : "60", m_pictures,
+                        m_work / m_pictures, m_missed);
+        m_pictures = m_missed = 0;
+        m_work = 0;
+    }
     void Change(bool steady) {
+        Report();
         m_steady = steady;
         m_sinceChange = 0;
-        if (m_lines++ < 200) std::printf("[pace] %s\n", steady ? "steady 30" : "up to 60");
+        if (m_lines++ < 400) std::printf("[pace] %s\n", steady ? "steady 30" : "up to 60");
     }
     bool m_steady = false;
     uint32_t m_frames = 0, m_late = 0, m_sinceChange = 1u << 20, m_wait = 90, m_lines = 0;
+    uint32_t m_pictures = 0, m_missed = 0;
+    double m_work = 0;
 };
 }
 extern "C" void Prime3_LookFrame(); // prime3_look_natives.cpp
 
+// Why frames come late, once per 240 frames ("[late]" in the log): the game's own work between two frame ends, and how
+// long after that the drawing threads reached the frame's breakpoint. A frame has 33.3 ms (two retraces).
+namespace {
+struct LateFrames {
+    int frames = 0, late = 0, game = 0, drawing = 0, other = 0, after = 0;
+    double work = 0, workMax = 0, wait = 0, waitMax = 0;
+    void Add(double workMs, double waitMs, uint32_t retraces) {
+        if (retraces > 12) return; // loading or a pause
+        ++frames;
+        work += workMs; workMax = std::max(workMax, workMs);
+        wait += waitMs; waitMax = std::max(waitMax, waitMs);
+        if (waitMs > 0.5) ++after;
+        if (retraces > 2) {
+            ++late;
+            ++(workMs > 33.0 ? game : workMs + waitMs > 32.0 ? drawing : other);
+        }
+        if (frames < 240) return;
+        std::printf("[late] of 240 frames %d late: game itself %d, waiting for drawing %d, other %d; game work %.1f ms "
+                    "(max %.1f), drawing done after it in %d frames, %.2f ms on average (max %.1f)\n",
+                    late, game, drawing, other, work / frames, workMax, after, wait / frames, waitMax);
+        *this = {};
+    }
+};
+}
+
 extern "C" void Prime3_FrameEnd_803e9f78(CpuContext* ctx)
 {
     Prime3_LookFrame();
+#if defined(__SWITCH__)
+    // Test aid, perf.cfg `test_slow N`: every picture takes N ms longer, as in a scene that is too heavy.
+    static const int testSlow = kartpad_opt("test_slow", 0);
+    if (testSlow > 0) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(testSlow);
+        while (std::chrono::steady_clock::now() < until) {}
+    }
+#endif
     static const ::GuestFunctions::Entry frameEnd = ::GuestFunctions::BaseTranslation(0x803E9F78u);
     // The wait below would otherwise spin without retraces: wait here (at most ~100 ms) for the retrace that
     // counts the last frame down, as the game would on hardware.
@@ -171,6 +236,8 @@ extern "C" void Prime3_FrameEnd_803e9f78(CpuContext* ctx)
     const uint32_t retraceStart = VI_HLE_RetraceCount();
     const int32_t counterStart = static_cast<int32_t>(Memory::Read32(0x8067DEC8u));
     auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    static Clock::time_point left = t0; // when the last frame end was left
+    const double workMs = ms(left, t0);
     auto pass = [&](bool sleep) -> bool {
         auto a = Clock::now();
         if (sleep) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); auto b = Clock::now(); msSleep += ms(a, b); a = b; }
@@ -208,7 +275,9 @@ extern "C" void Prime3_FrameEnd_803e9f78(CpuContext* ctx)
     }
     static EvenFrames even;
     static uint32_t last = VI_HLE_RetraceCount();
-    const uint32_t retraces = even.Next(VI_HLE_RetraceCount() - last);
+    static LateFrames lateFrames;
+    lateFrames.Add(workMs, msBusyUntil < 0 ? ms(t0, Clock::now()) : msBusyUntil, VI_HLE_RetraceCount() - last);
+    const uint32_t retraces = even.Next(VI_HLE_RetraceCount() - last, workMs);
     for (int i = 0; i < 40 && VI_HLE_RetraceCount() - last < retraces; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         P3_DeliverGpuEvents(ctx);
@@ -217,6 +286,7 @@ extern "C" void Prime3_FrameEnd_803e9f78(CpuContext* ctx)
         yieldThread(ctx);
     }
     last = VI_HLE_RetraceCount();
+    left = Clock::now();
     frameEnd(ctx);
 }
 REGISTER_NATIVE_WRAPPER_AS(0x803E9F78, Prime3_FrameEnd_803e9f78, "Prime3 frame end: deliver due retraces");

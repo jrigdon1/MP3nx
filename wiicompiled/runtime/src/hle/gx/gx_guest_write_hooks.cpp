@@ -8,6 +8,10 @@
 #include <array>
 #include <cstdio>
 
+#if defined(__SWITCH__)
+extern "C" int kartpad_opt(const char* key, int fallback);
+#endif
+
 namespace GxGuestWrite {
 namespace {
 
@@ -68,6 +72,18 @@ GuestRamAlias ResolveAlias(uint32_t guestBase, size_t size) noexcept {
 void InstallAuroraHooks() {
     g_aliases[0] = ResolveAlias(Memory::kMem1CachedBase, Memory::kMem1Size);
     g_aliases[1] = ResolveAlias(Memory::kMem2CachedBase, Memory::kMem2Size);
+#if defined(__SWITCH__)
+    // Each guest alias has its own host address here, and GuestToHostPtr hands Aurora the physical one. Compared with
+    // the cached one no texture or vertex array was ever recognized, so all of them were read and hashed again in
+    // every frame (about 7 MiB; the PC build: 0.02). perf.cfg `write_tracking` 0 goes back to that. On
+    // since build 46: played on the console in build 45, late frames 11.5% -> 0.75%, textures right.
+    const bool tracking = kartpad_opt("write_tracking", 1) != 0;
+    if (tracking) {
+        g_aliases[0].hostBase = ResolveAlias(CanonicalizeGxMainRamAddress(Memory::kMem1CachedBase), 1).hostBase;
+        g_aliases[1].hostBase = ResolveAlias(CanonicalizeGxMainRamAddress(Memory::kMem2CachedBase), 1).hostBase;
+    }
+    std::printf("[textures] write tracking %s\n", tracking ? "on" : "off (as before)");
+#endif
     if (g_aliases[0].hostBase == nullptr || g_aliases[1].hostBase == nullptr) {
         // Without both banks a host pointer cannot be classified, so leaving the
         // hooks uninstalled is the only safe answer: aurora then digests every

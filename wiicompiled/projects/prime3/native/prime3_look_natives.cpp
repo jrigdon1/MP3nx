@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include "mii_convert.h"
 #include "abi_bridge.h"
 #include "guest_function_imports.h"
 #include "hle_stubs.h"
@@ -205,6 +206,23 @@ float Raised(uint32_t player, uint32_t input) {
 
 // Once a frame, whether or not the game runs the player's usual controls (prime3_os_natives.cpp, frame end).
 extern "C" void Prime3_LookFrame() {
+    // For the log: what the game's Mii library (0x8067E8F0) made of the file with the Switch's Miis.
+    static uint32_t miiState = ~0u;
+    if (const uint32_t library = Memory::Read32(0x8067E8F0u); library != 0) {
+        const uint32_t state = Memory::Read32(library + 0x1B40u), file = Memory::Read32(library + 0x10u);
+        if (state != 6 && state != miiState && file != 0) {
+            miiState = state;
+            // The red the Wii lacks (mii_convert.h) in the library's four lists of hair colours, in place of number 2.
+            constexpr uint32_t kReddish = 0x552617FFu;
+            if (Memory::Read32(file + 0x1F1C8u) == 0x4E582D4Du && Memory::Read8(file + static_cast<uint32_t>(MiiConvert::kRedAt)) == 1)
+                for (uint32_t list : {0x8058A420u, 0x8058A440u, 0x8058A510u, 0x8058A548u})
+                    for (uint32_t at = list - 8; at < list + 32; at += 4)
+                        if (Memory::Read32(at) == kReddish) Memory::Write32(at, MiiConvert::kRedColor);
+            uint32_t records = 0;
+            for (uint32_t i = 0; i < 100; ++i) records += Memory::Read32(file + 4 + i * 0x4Au + 0x18u) != 0;
+            std::printf("[mii] the game's library: state %u, %u Miis in its file\n", state, records);
+        }
+    }
     if (!StickLook::g.enabled.load(std::memory_order_relaxed)) return;
     const int64_t now = StickLook::NowMs();
     const bool falling = FallingFight() && !MenuPointer() && !VisorMenuOpen();
@@ -380,6 +398,10 @@ extern "C" void Prime3_LookBegin(uint32_t player, uint32_t input) {
                     std::atan2(ReadF(player + 0x40u), ReadF(player + 0x50u)) * 57.2958f, camYaw,
                     ReadF(player + 0x184u), ReadF(player + 0x188u), ReadF(player + 0x18Cu), StickLook::g.raise.load(std::memory_order_relaxed), camera * 57.2958f, ReadF(player + 0x77Cu) * 57.2958f);
     }
+    if (StickLook::g.pointing.load(std::memory_order_relaxed)) {
+        s_holds = false; // the game's own looking, with the pointer
+        return;
+    }
     if (s_mode == Mode::Locked && known) SetRaise(player, std::clamp(camera, -kMaxRaise, kMaxRaise));
     // With the lock button held the game leaves the view angle alone and skips Prime3_LookPitch.
     if (InCinematic()) return;
@@ -387,7 +409,7 @@ extern "C" void Prime3_LookBegin(uint32_t player, uint32_t input) {
 }
 
 extern "C" void Prime3_LookPitch(uint32_t player, uint32_t input) {
-    if (!StickLook::g.enabled.load(std::memory_order_relaxed)) return;
+    if (!StickLook::g.enabled.load(std::memory_order_relaxed) || StickLook::g.pointing.load(std::memory_order_relaxed)) return;
     if (s_mode == StickLook::Mode::Look) SetRaise(player, Raised(player, input));
     else if (s_mode == StickLook::Mode::VisorMenu) SetRaise(player, ReadF(player + 0x77Cu));
 }
@@ -473,6 +495,7 @@ extern "C" void Prime3_LookYaw(CpuContext* ctx, uint32_t player, uint32_t stack)
         }
     }
     if (s_mode != StickLook::Mode::Look && s_mode != StickLook::Mode::VisorMenu) return;
+    if (StickLook::g.pointing.load(std::memory_order_relaxed)) return;
     const float turn = s_mode == StickLook::Mode::Look ? -StickLook::g.turn.load(std::memory_order_relaxed) : 0.0f;
     static const ::GuestFunctions::Entry setTurn = ::GuestFunctions::BaseTranslation(0x80139074u); // SetAngularVelocityOR
     const CpuContext saved = *ctx; // the translated caller may count on any register here
@@ -488,5 +511,6 @@ extern "C" void Prime3_LookYaw(CpuContext* ctx, uint32_t player, uint32_t stack)
 }
 
 extern "C" uint32_t Prime3_LookCamera(uint32_t state) {
-    return StickLook::g.enabled.load(std::memory_order_relaxed) && StickLook::Current() == StickLook::Mode::Look ? 1u : state;
+    return StickLook::g.enabled.load(std::memory_order_relaxed) && !StickLook::g.pointing.load(std::memory_order_relaxed) &&
+                   StickLook::Current() == StickLook::Mode::Look ? 1u : state;
 }

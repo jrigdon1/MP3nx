@@ -2,6 +2,9 @@
 
 #include "../gfx/recording.hpp"
 
+#include <array>
+#include <cstdlib>
+#include <limits>
 #include <cmath>
 #include <cstring>
 
@@ -415,7 +418,7 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
   return info;
 }
 
-static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
+static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info, const MatrixUse& use) noexcept {
   buf.append<f32>(g_gxState.renderViewport.width);
   buf.append<f32>(g_gxState.renderViewport.height);
   buf.append<f32>(g_gxState.logicalViewport.width);
@@ -441,16 +444,34 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
   }
   buf.append(proj);
 
+  const auto matrix = [&buf](bool used, const Mat3x4<float>& mtx) {
+    if (used) {
+      buf.append(mtx);
+    } else {
+#if !defined(__SWITCH__)
+      // Test aid AURORA_TEST_POISON_MATRICES=1: a matrix wrongly left out makes its object vanish.
+      static const bool poison = std::getenv("AURORA_TEST_POISON_MATRICES") != nullptr;
+      if (poison) {
+        std::array<float, 12> nan;
+        nan.fill(std::numeric_limits<float>::quiet_NaN());
+        static_assert(sizeof(nan) == sizeof(mtx));
+        buf.append(nan);
+        return;
+      }
+#endif
+      buf.append_uninitialized(sizeof(mtx));
+    }
+  };
   for (int i = 0; i < MaxPnMtx; i++) {
-    buf.append(g_gxState.pnMtx[i].pos);
+    matrix((use.posTex >> i & 1u) != 0, g_gxState.pnMtx[i].pos);
   }
 
   for (int i = 0; i < MaxTexMtx; i++) {
-    buf.append(g_gxState.texMtxs[i]);
+    matrix((use.posTex >> (MaxPnMtx + i) & 1u) != 0, g_gxState.texMtxs[i]);
   }
 
   for (int i = 0; i < MaxPnMtx; i++) {
-    buf.append(g_gxState.pnMtx[i].nrm);
+    matrix((use.normal >> i & 1u) != 0, g_gxState.pnMtx[i].nrm);
   }
 
   for (int i = 0; i < info.loadsTevReg.size(); ++i) {
@@ -544,7 +565,21 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info) noexcept {
   }
 }
 
-gfx::Range build_uniform(const ShaderInfo& info) noexcept {
+MatrixUse shader_matrix_use(const ShaderConfig& config, const ShaderInfo& info) noexcept {
+  MatrixUse use{.posTex = 0, .normal = 0};
+  for (int i = 0; i < MaxTexCoord; ++i) {
+    if (info.indexAttr.test(GX_VA_TEX0MTXIDX + i)) {
+      return {}; // chosen by each vertex
+    }
+    const auto& tcg = config.tcgs[i];
+    if (const u32 index = static_cast<u32>(tcg.mtx) / 3; tcg.mtx != GX_IDENTITY && index < MaxPnMtx + MaxTexMtx) {
+      use.posTex |= 1u << index;
+    }
+  }
+  return use;
+}
+
+gfx::Range build_uniform(const ShaderInfo& info, const MatrixUse& use) noexcept {
   ZoneScoped;
   // Fill the frame's uniform staging directly; uniformSize bounds what fill_uniform writes.
   auto [mapped, range] = gfx::map_uniform(info.uniformSize);
@@ -552,7 +587,7 @@ gfx::Range build_uniform(const ShaderInfo& info) noexcept {
     return {};
   }
   ByteBuffer buf{mapped.data(), mapped.size()};
-  fill_uniform(buf, info);
+  fill_uniform(buf, info, use);
   range.size = static_cast<uint32_t>(buf.size());
   return range;
 }
@@ -561,7 +596,7 @@ gfx::Range build_uniform(const ShaderInfo& info, ByteBuffer& scratch) noexcept {
   ZoneScoped;
   scratch.clear();
   scratch.reserve_extra(info.uniformSize);
-  fill_uniform(scratch, info);
+  fill_uniform(scratch, info, {});
   return gfx::push_uniform(scratch.data(), scratch.size());
 }
 } // namespace aurora::gx

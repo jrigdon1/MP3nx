@@ -16,6 +16,7 @@ extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size);
 #include "runtime_log.h"
 #include "runtime_product.h"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
@@ -994,6 +995,11 @@ extern "C" int32_t DVDReadPrio_8015E834(uint32_t fileInfoPtr, uint32_t bufferPtr
                             "DVD read destination is outside guest memory");
     }
 
+    static const bool trace = std::getenv("PRIME_DISC_TRACE") != nullptr; // test aid: the pattern of the reads
+    if (trace) {
+        std::printf("[dr] %lld %s %u %u\n", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count()), entry.hostPath.filename().string().c_str(), uOffset, uLength);
+    }
     std::vector<uint8_t> tempBuf;
     DvdReadContract::HostReadFailure failure;
     if (!DvdReadContract::ReadExact(entry.hostPath, uOffset, uLength, tempBuf, failure)) {

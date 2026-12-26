@@ -9,6 +9,8 @@ inline constexpr uint64_t UniformBufferSize = 25165824; // 24 MiB
 inline constexpr uint64_t VertexBufferSize = 8388608;   // 8 MiB
 inline constexpr uint64_t IndexBufferSize = 4194304;    // 4 MiB
 inline constexpr uint64_t StorageBufferSize = 25165824; // 24 MiB
+// Behind the part every frame fills anew: vertex arrays that stay the same (gx/command_processor.cpp, KeptArray).
+inline constexpr uint64_t KeptStorageSize = 50331648; // 48 MiB
 #if defined(AURORA_GFX_DEKO3D)
 inline constexpr uint64_t TextureUploadSize = 16777216; // 16 MiB; larger uploads go through the queue
 #else

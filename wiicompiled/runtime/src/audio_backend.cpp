@@ -40,14 +40,40 @@ void* g_outMem[kOutBuffers];
 void Feed() {
     prime_switch_audio_thread("audio-out");
     std::vector<int16_t> extra(kOutFrames * 2);
-    uint64_t underruns = 0, blocks = 0, dropouts = 0;
+    uint64_t underruns = 0, blocks = 0, dropouts = 0, held = 0;
     int peak = 0, lowest = INT32_MAX;
     bool primed = false;
+    // Buffers the system has played wait here until there is sound for them. What the system still holds (up to 140 ms)
+    // is the reserve for a slow picture: silence is queued only when that is nearly used up. It used to be queued the
+    // moment a block was missing, so the reserve was delay and nothing else.
+    constexpr int kKeepQueued = 2;
+    AudioOutBuffer* idle[kOutBuffers];
+    int idleCount = 0;
     for (int i = 0; i < kOutBuffers; ++i) audoutAppendAudioOutBuffer(&g_outBuf[i]);
     while (!g_feederStop.load()) {
-        AudioOutBuffer* done = nullptr;
+        AudioOutBuffer* back = nullptr;
         u32 count = 0;
-        if (R_FAILED(audoutWaitPlayFinish(&done, &count, 100'000'000ull)) || !done || count == 0) continue;
+        if (idleCount == 0) {
+            if (R_FAILED(audoutWaitPlayFinish(&back, &count, 100'000'000ull)) || !back || count == 0) continue;
+        } else if (R_FAILED(audoutGetReleasedAudioOutBuffer(&back, &count)) || count == 0) {
+            back = nullptr;
+        }
+        if (back != nullptr && idleCount < kOutBuffers) idle[idleCount++] = back;
+        if (primed && kOutBuffers - idleCount > kKeepQueued) {
+            bool enough;
+            {
+                std::lock_guard<std::mutex> lock(g_feedMutex);
+                enough = g_main && SDL_GetAudioStreamAvailable(g_main) >= int(kOutBytes);
+            }
+            if (!enough) {
+                ++held;
+                svcSleepThread(3'000'000);
+                continue;
+            }
+        }
+        AudioOutBuffer* done = idle[0];
+        for (int i = 1; i < idleCount; ++i) idle[i - 1] = idle[i];
+        --idleCount;
         auto* out = static_cast<int16_t*>(done->buffer);
         int got = 0;
         {
@@ -69,11 +95,15 @@ void Feed() {
         }
         if (g_main && got < int(kOutBytes)) ++underruns;
         for (int i = 0; i < kOutFrames * 2; i += 8) peak = std::max(peak, std::abs(int(out[i])));
-        if (++blocks % 1500 == 0) {  // every 30 s
+        static uint64_t reported = 0;
+        ++blocks;
+        // Every 30 s, and every 5 s while there are new dropouts.
+        if (blocks % 1500 == 0 || (blocks % 250 == 0 && dropouts != reported)) {
+            reported = dropouts;
             RT_LOG(RT_TAG_AUDIO) << "[audio] switch output: " << underruns << " short blocks of " << blocks
                                  << ", loudest sample " << peak << " of 32767; " << dropouts
                                  << " dropouts, least queued " << (lowest == INT32_MAX ? -1 : lowest / int(kOutBytes / 20))
-                                 << " ms" << std::endl;
+                                 << " ms, held back " << held << std::endl;
             peak = 0;
             lowest = INT32_MAX;
         }

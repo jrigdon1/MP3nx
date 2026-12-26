@@ -949,9 +949,18 @@ extern "C" void GX_HLE_FIFO_Write16(uint16_t val) { FifoWrite(static_cast<u32>(v
 extern "C" void GX_HLE_FIFO_Write8(uint8_t val) { FifoWrite(static_cast<u32>(val), 1); }
 
 extern "C" void GX_HLE_FIFO_WriteCommand(uint8_t command, uint32_t first, uint32_t second) {
+#if defined(RECOMP_GAME_PRIME3)
+    // Nobody follows the stream here (gx_vtx_shadow.h), so a whole command goes to the worker in one step.
+    if (GxWorker::ShouldDefer() && g_auroraFrameActive.load(std::memory_order_acquire) && !IsDisplayListActive()) {
+        GxWorker::FifoWrite(command, 1);
+        GxWorker::FifoWrite(first, 4);
+        GxWorker::FifoWrite(second, 4);
+        return;
+    }
+#endif
     // Only skip the intermediate parser states for a whole list call at a command boundary.
     if (GxWorker::ShouldDefer() && g_auroraFrameActive.load(std::memory_order_acquire) &&
-        !IsDisplayListActive() && GxVtxShadow::g_tracker.CanStartListCall(command)) {
+        !IsDisplayListActive() && GxVtxShadow::OnGameThread() && GxVtxShadow::g_tracker.CanStartListCall(command)) {
         GxVtxShadow::Tracker::PrefetchList(first);
         GxWorker::FifoWrite(command, 1);
         GxWorker::FifoWrite(first, 4);

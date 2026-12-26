@@ -218,12 +218,11 @@ void write_data_grow(const void* data, uint32_t length) {
   detail::sBufferCapacity = newCapacity;
 }
 
-void publish() noexcept {
+static void publish_to(uint64_t target) noexcept {
   if (!sFrameActive || kProcessingMode == ProcessingMode::Drain || detail::sInDisplayList) {
     return;
   }
 
-  const uint64_t target = sStreamBase + detail::sBufferSize;
   if (target > sPublished.load(std::memory_order_relaxed)) {
     sPendingDraws = 0;
     sPublished.store(target, std::memory_order_release);
@@ -233,6 +232,23 @@ void publish() noexcept {
       process_to(target, std::memory_order_relaxed);
     }
   }
+}
+
+void publish() noexcept { publish_to(sStreamBase + detail::sBufferSize); }
+
+static uint64_t sBatchEnd = 0; // producer only
+
+void publish_batch() noexcept {
+  constexpr uint64_t kBatch = 1024;
+  sBatchEnd = sStreamBase + detail::sBufferSize;
+  if (sBatchEnd - sPublished.load(std::memory_order_relaxed) >= kBatch) {
+    publish_to(sBatchEnd);
+  }
+}
+
+void publish_batched() noexcept {
+  // The buffer may have been emptied since (clear_buffer, init).
+  publish_to(std::min(sBatchEnd, sStreamBase + detail::sBufferSize));
 }
 
 DrawSyncCallback set_draw_sync_callback(DrawSyncCallback callback) noexcept {

@@ -18,6 +18,7 @@ struct Reading {
     Kind kind = Kind::None;
     float x = 0.0f, y = 0.0f, z = 0.0f;
     float spin = 0.0f;                       // how fast it turns, about any axis, in turns per second
+    float wx = 0.0f, wy = 0.0f, wz = 0.0f;   // the same turning about each axis, turns per second
     bool nunchuk = false;                    // the left Joy-Con's reading follows
     float nx = 0.0f, ny = 0.0f, nz = 0.0f;
 };
@@ -77,6 +78,54 @@ private:
     float m_gx = 0.0f, m_gy = 0.0f, m_gz = 0.0f, m_time = 0.0f;
     float m_side0 = 0.0f, m_pitch0 = 0.0f, m_pitch = 0.0f;
     Output m_out;
+};
+
+// Aiming with a right Joy-Con: how fast it turns to the right and upwards as the player sees it, however it is held.
+class Aim {
+public:
+    struct Output { float right = 0.0f, up = 0.0f; }; // radians per second
+
+    Output Update(const Reading& r, float dt) {
+        const float length = std::sqrt(r.x * r.x + r.y * r.y + r.z * r.z);
+        if (r.kind != Kind::Remote || !std::isfinite(length) || length < 0.05f || dt <= 0.0f) {
+            m_started = false;
+            return {};
+        }
+        constexpr float kTurn = 6.2831853f;
+        const float w[3] = {r.wx * kTurn * m_sign, r.wy * kTurn * m_sign, r.wz * kTurn * m_sign};
+        const float a[3] = {r.x, r.y, r.z};
+        if (!m_started) std::copy(a, a + 3, m_g);
+        // Gravity turns the other way round in the Joy-Con's frame: g' = g x w. The sensor corrects it slowly, so a flick
+        // does not tilt it. How well the two agree also tells whether the sensor counts its turns the way assumed here.
+        const float d[3] = {m_g[1] * w[2] - m_g[2] * w[1], m_g[2] * w[0] - m_g[0] * w[2], m_g[0] * w[1] - m_g[1] * w[0]};
+        if (m_started && std::fabs(length - 1.0f) < 0.15f && r.spin > 0.05f) {
+            for (int i = 0; i < 3; ++i) m_agree += (a[i] - m_last[i]) * d[i] * m_sign;
+            m_agree = std::clamp(m_agree, -1.0f, 1.0f);
+            if (m_agree * m_sign < -0.02f) m_sign = -m_sign;
+        }
+        std::copy(a, a + 3, m_last);
+        const float pull = m_started ? 1.0f - std::exp(-dt * (std::fabs(length - 1.0f) < 0.15f ? 3.0f : 0.3f)) : 1.0f;
+        m_started = true;
+        for (int i = 0; i < 3; ++i) m_g[i] += d[i] * dt;
+        for (int i = 0; i < 3; ++i) m_g[i] += (a[i] - m_g[i]) * pull;
+        const float g = std::max(std::sqrt(m_g[0] * m_g[0] + m_g[1] * m_g[1] + m_g[2] * m_g[2]), 0.05f);
+        const float u[3] = {-m_g[0] / g, -m_g[1] / g, -m_g[2] / g};
+        // The level axis to the right of where it points (its y axis): y x u. Standing on its end it has none; then its own x.
+        float rx = u[2], rz = -u[0];
+        const float flat = std::hypot(rx, rz);
+        if (flat > 0.1f) { rx /= flat; rz /= flat; } else { rx = 1.0f; rz = 0.0f; }
+        Output o{-(w[0] * u[0] + w[1] * u[1] + w[2] * u[2]), w[0] * rx + w[2] * rz};
+        // An unsteady hand and the sensor's rest value: nothing below ~1 degree a second, all of it from ~4.
+        const float speed = std::hypot(o.right, o.up), keep = std::clamp((speed - 0.017f) / 0.053f, 0.0f, 1.0f);
+        o.right *= keep;
+        o.up *= keep;
+        return o;
+    }
+    float Sign() const { return m_sign; }
+
+private:
+    bool m_started = false;
+    float m_g[3] = {}, m_last[3] = {}, m_agree = 0.0f, m_sign = 1.0f;
 };
 
 // A right Joy-Con as the Wii Remote. The accelerometer goes to the game unchanged, which is all a flick or a shake needs.

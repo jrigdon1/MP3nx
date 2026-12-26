@@ -494,7 +494,8 @@ void initialize() {
                "Shared Vertex Buffer");
   createBuffer(g_resources.indexBuffer, wgpu::BufferUsage::Index | wgpu::BufferUsage::CopyDst, IndexBufferSize,
                "Shared Index Buffer");
-  createBuffer(g_resources.storageBuffer, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst, StorageBufferSize,
+  createBuffer(g_resources.storageBuffer, wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst,
+               StorageBufferSize + KeptStorageSize,
                "Shared Storage Buffer");
 
   for (size_t i = 0; i < g_stagingBuffers.size(); ++i) {

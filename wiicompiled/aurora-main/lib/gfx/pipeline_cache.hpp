@@ -43,6 +43,9 @@ PipelineRef find_pipeline(const rmlui::PipelineConfig& config);
 
 bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline);
 
+// Whether the pipeline is built; it then stays so. Looking it up again by its config tells nothing new.
+bool pipeline_ready(PipelineRef ref) noexcept;
+
 // While alive, get_pipeline on this thread waits for pending pipelines instead of skipping the draw.
 struct RequireReadyPipelinesScope {
   explicit RequireReadyPipelinesScope(bool enabled) noexcept;

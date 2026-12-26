@@ -1,3 +1,4 @@
+#include "port_menu.h"
 #include "settings_overlay.h"
 #include "gx_worker.h"
 #include "audio_backend.h"
@@ -1883,6 +1884,84 @@ void DrawRestartPrompt() {
     ImGui::EndPopup();
 }
 
+#if defined(RECOMP_GAME_PRIME3)
+// The options screen of the Prime 3 port (port_menu.h).
+void DrawPortMenu() {
+    PortMenu::State& m = PortMenu::g;
+    if (!m.open) return;
+    static constexpr const char* kLanguages[] = {"English", "Deutsch", "Fran\xC3\xA7" "ais", "Espa\xC3\xB1" "ol", "Italiano"};
+    struct Line { const char* button; const char* does; };
+    static constexpr Line kHandheld[] = {
+        {"Left stick", "Move"}, {"Right stick", "Look; pointer in menus"}, {"A / ZR", "Fire, OK"}, {"B", "Jump, back"},
+        {"ZL (hold)", "Lock on, scan"}, {"L", "Grapple Lasso; again to yank"}, {"R", "Missile"}, {"Y", "Morph Ball"},
+        {"X", "Ball jump (shake)"}, {"D-pad left (hold)", "Visor ring"}, {"D-pad right (hold)", "Hypermode"},
+        {"- / D-pad up", "Map and menu"}, {"D-pad down", "Hints (Wii 2)"}, {"+", "HOME menu of the Wii"},
+        {"Right stick held in", "Levers: push, pull, twist"}, {"Both sticks held in", "Shake free"}};
+    static constexpr Line kJoyCons[] = {
+        {"Left stick", "Move"}, {"Point the right one, right stick", "Aim; the view turns at the edges"}, {"X", "Pointer back to the middle"}, {"A", "Fire, OK; bomb in the ball"},
+        {"B / ZR", "Jump, back; boost in the ball"}, {"ZL (hold)", "Lock on, scan, Spider Ball"}, {"R / D-pad down", "Missile"},
+        {"Y / L", "Morph Ball"}, {"D-pad left (hold)", "Visor ring"}, {"D-pad right (hold)", "Hypermode"},
+        {"Flick the right one up", "Ball jump"}, {"ZL, flick the left one", "Grapple Lasso: throw"},
+        {"Pull the left one back", "Grapple Lasso: yank"}, {"Move the right one", "Levers: push, pull, twist"},
+        {"-", "Map and menu"}, {"+ (hold)", "Hypermode"}, {"Left stick pressed", "Hints (Wii 2)"}};
+    static constexpr Line kController[] = {
+        {"Left stick", "Move"}, {"Right stick", "Look; pointer in menus"}, {"A / ZR", "Fire, OK"}, {"B", "Jump, back"},
+        {"ZL (hold)", "Lock on, scan"}, {"L", "Grapple Lasso; again to yank"}, {"R", "Missile"}, {"Y", "Morph Ball"},
+        {"X (hold)", "Visor ring; ball jump"}, {"+ (hold)", "Hypermode"}, {"-", "Map and menu"},
+        {"Left stick pressed", "Hints (Wii 2)"}, {"Right stick pressed", "Grapple Lasso"},
+        {"D-pad", "Levers: push, pull, twist"}, {"Both sticks pressed", "HOME menu of the Wii"}};
+    const ImGuiViewport* view = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(view->Pos, ImGuiCond_Always);
+    ImGui::SetNextWindowSize(view->Size, ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.88f);
+    if (ImGui::Begin("Prime 3 options", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
+                                                   ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav)) {
+        ImGui::SetWindowFontScale(1.0f); // the last picture's scale is still set
+        const float scale = view->Size.y / 720.0f * 13.0f / ImGui::GetFontSize(); // sizes below are for a 720-line picture
+        const float w = view->Size.x, u = view->Size.y / 720.0f;
+        const ImVec4 bright(0.55f, 0.88f, 1.0f, 1.0f), plain(0.75f, 0.80f, 0.85f, 1.0f), dim(0.5f, 0.56f, 0.62f, 1.0f);
+        const auto text = [&](float x, float y, float size, const ImVec4& color, const char* s) {
+            ImGui::SetWindowFontScale(scale * size);
+            ImGui::SetCursorPos(ImVec2(x, y * u));
+            ImGui::TextColored(color, "%s", s);
+        };
+        if (m.page == 0) {
+            text(w * 0.12f, 70, 3.4f, bright, "Port options");
+            const bool restart = m.options.language != m.startedLanguage;
+            const char* names[] = {"Language", "Joy-Con motion", "Joy-Con aiming speed", "Show the buttons", "Back to the game"};
+            const std::string aim = m.options.aim == 0 ? "Off" : std::to_string(m.options.aim) + "%";
+            const char* values[] = {kLanguages[m.options.language], m.options.motion != 0 ? "On" : "Off", aim.c_str(), "", ""};
+            const char* help[] = {restart ? "Close the game and start it again to see the new language."
+                                          : "Menus, scans and messages. The voices stay English.",
+                                  "Joy-Cons taken off: turn the right one to aim, flick and pull as on the Wii. Off: buttons only.",
+                                  "How far the pointer moves when you turn the right Joy-Con. X puts it back in the middle.",
+                                  "What each button does, in handheld mode and with a controller.", ""};
+            for (int i = 0; i < 5; ++i) {
+                const ImVec4& c = i == m.row ? bright : plain;
+                if (i == m.row) text(w * 0.09f, 180.0f + 62 * i, 2.4f, bright, ">");
+                text(w * 0.12f, 180.0f + 62 * i, 2.4f, c, names[i]);
+                if (values[i][0] != 0) text(w * 0.52f, 180.0f + 62 * i, 2.4f, c, (std::string("< ") + values[i] + " >").c_str());
+            }
+            text(w * 0.12f, 520, 1.6f, restart && m.row == 0 ? ImVec4(1.0f, 0.78f, 0.3f, 1.0f) : plain, help[m.row]);
+            text(w * 0.12f, 620, 1.6f, dim, "Up / down: choose    Left / right: change    A: OK    B: back    The game keeps running.");
+        } else {
+            const int shown = m.shownLayout;
+            text(w * 0.08f, 40, 2.8f, bright, shown == 0 ? "Buttons: handheld" : shown == 1 ? "Buttons: separate Joy-Cons, motion on" : "Buttons: controller");
+            text(w * 0.08f, 95, 1.5f, dim, shown == m.layout ? "In use now" : shown == 1 ? "Joy-Cons taken off, with Joy-Con motion on" : shown == 2 ? "Pro Controller, or Joy-Cons with motion off" : "Joy-Cons on the console");
+            const Line* lines = shown == 0 ? kHandheld : shown == 1 ? kJoyCons : kController;
+            const int count = shown == 0 ? int(std::size(kHandheld)) : shown == 1 ? int(std::size(kJoyCons)) : int(std::size(kController));
+            for (int i = 0; i < count; ++i) {
+                const float y = 140.0f + 29 * i;
+                text(w * 0.08f, y, 1.75f, bright, lines[i].button);
+                text(w * 0.40f, y, 1.75f, plain, lines[i].does);
+            }
+            text(w * 0.08f, 650, 1.6f, dim, "Left / right: the other layouts    B: back");
+        }
+    }
+    ImGui::End();
+}
+#endif
+
 void DrawTopBar() {
     if (!g_topBarVisible) {
         return;
@@ -2150,6 +2229,9 @@ void Draw() noexcept {
         DrawShaderCompilationStatus();
     }
     DrawFpsOverlay();
+#if defined(RECOMP_GAME_PRIME3)
+    DrawPortMenu();
+#endif
     DrawTopBar();
     DrawExitPrompt();
     DrawRestartPrompt();

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <fcntl.h>
@@ -12,20 +13,84 @@
 #include <mutex>
 #include <string>
 #include <cstring>
+#include <deque>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <unistd.h>
 
+extern "C" int kartpad_opt(const char* key, int fallback);
+
 namespace {
-struct Open { int fd; off_t size; uint64_t used; };
-std::mutex g_mutex;
+// Reading ahead (build 51). The game reads the disc on its own thread, 2 ms a time, hundreds of times while the next area
+// comes in; 84% of those reads continue where the last one of the same file ended. A thread on another core fetches the
+// next pieces, so that they are a copy when the game asks. What the game sees does not change: a read is still
+// finished when it returns. perf.cfg `read_ahead N`: KiB to stay ahead (256; 0: off); `read_ahead_check 1`: compare all.
+constexpr uint32_t kPiece = 64 * 1024;
+struct Piece { uint64_t start; std::vector<uint8_t> data; uint64_t End() const { return start + data.size(); } };
+struct Open {
+    int fd = -1;
+    off_t size = 0;
+    uint64_t used = 0;
+    uint64_t lastEnd = ~0ull;    // where the game's last read ended
+    std::deque<Piece> pieces;    // one after the other without gaps
+    uint64_t wantEnd = 0;        // the reader stays busy with this file up to here
+    uint64_t fetching = 0;       // piece being read now, valid while busy
+    uint32_t fetchingSize = 0;
+    bool busy = false;
+    uint32_t turn = 0;           // counts the times the pieces were thrown away
+    uint64_t Next() const { return pieces.empty() ? nextStart : pieces.back().End(); }
+    uint64_t nextStart = 0;      // where the pieces begin while there are none
+};
+std::mutex g_mutex;              // everything below and the files; never held while the card is read
+std::mutex g_card;               // the card: a file has one position
+std::condition_variable g_work, g_done;
 std::map<std::string, Open> g_open;
 std::map<std::string, uint32_t> g_read; // file name -> KB since the last report
 uint64_t g_clock = 0, g_bytes = 0;
-uint32_t g_count = 0;
+uint32_t g_count = 0, g_ahead = 0, g_wrong = 0;
 std::atomic<uint64_t> g_lastReadTick{0};  // when the last read ended (armGetSystemTick)
 double g_ms = 0, g_worst = 0;
 constexpr size_t kMaxOpen = 12;
+
+uint32_t AheadBytes() {
+    static const uint32_t n = static_cast<uint32_t>(std::clamp(kartpad_opt("read_ahead", 256), 0, 2048)) * 1024;
+    return n;
+}
+
+bool ReadCard(int fd, uint64_t offset, uint32_t length, uint8_t* to) {
+    std::lock_guard card(g_card);
+    if (lseek(fd, static_cast<off_t>(offset), SEEK_SET) < 0) return false;
+    for (uint32_t done = 0; done < length;) {
+        const ssize_t n = read(fd, to + done, length - done);
+        if (n <= 0) return false;
+        done += static_cast<uint32_t>(n);
+    }
+    g_lastReadTick.store(armGetSystemTick(), std::memory_order_relaxed);
+    return true;
+}
+
+void Reader() {
+    std::unique_lock lock(g_mutex);
+    for (;;) {
+        Open* file = nullptr;
+        for (auto& [path, f] : g_open)
+            if (f.Next() < f.wantEnd && (file == nullptr || f.used > file->used)) file = &f;
+        if (file == nullptr) { g_work.wait(lock); continue; }
+        Piece piece{file->Next(), std::vector<uint8_t>(static_cast<size_t>(std::min<uint64_t>(kPiece, file->wantEnd - file->Next())))};
+        file->busy = true; // so it is not closed either
+        file->fetching = piece.start;
+        file->fetchingSize = static_cast<uint32_t>(piece.data.size());
+        const uint32_t turn = file->turn;
+        lock.unlock();
+        const bool ok = ReadCard(file->fd, piece.start, static_cast<uint32_t>(piece.data.size()), piece.data.data());
+        lock.lock();
+        file->busy = false;
+        if (!ok) file->wantEnd = 0;
+        else if (turn == file->turn) file->pieces.push_back(std::move(piece));
+        g_done.notify_all();
+    }
+}
 }
 
 // Milliseconds since the game last read the disc. Cache writes to the SD card wait for a quiet moment (build 30:
@@ -38,30 +103,83 @@ extern "C" uint64_t prime_switch_disc_quiet_ms() {
 // 0 = done, 1 = no file, 2 = bad offset, 3 = too short
 int prime_switch_disc_read(const std::string& path, uint64_t offset, uint32_t length, uint8_t* to) {
     const u64 start = armGetSystemTick();
-    std::lock_guard lock(g_mutex);
+    std::unique_lock lock(g_mutex);
     auto it = g_open.find(path);
     if (it == g_open.end()) {
         if (g_open.size() >= kMaxOpen) {
-            auto old = std::min_element(g_open.begin(), g_open.end(), [](auto& a, auto& b) { return a.second.used < b.second.used; });
-            close(old->second.fd);
-            g_open.erase(old);
+            auto old = g_open.end();
+            for (auto o = g_open.begin(); o != g_open.end(); ++o)
+                if (!o->second.busy && (old == g_open.end() || o->second.used < old->second.used)) old = o;
+            if (old != g_open.end()) {
+                close(old->second.fd);
+                g_open.erase(old);
+            }
         }
         const int fd = open(path.c_str(), O_RDONLY);
         if (fd < 0) return 1;
-        it = g_open.emplace(path, Open{fd, lseek(fd, 0, SEEK_END), 0}).first;
+        it = g_open.try_emplace(path).first;
+        it->second.fd = fd;
+        it->second.size = lseek(fd, 0, SEEK_END);
     }
-    Open& file = it->second;
+    Open& file = it->second; // only this thread takes files away
     file.used = ++g_clock;
-    if (file.size < 0 || offset >= static_cast<uint64_t>(file.size) || lseek(file.fd, static_cast<off_t>(offset), SEEK_SET) < 0) return 2;
+    if (file.size < 0 || offset >= static_cast<uint64_t>(file.size)) return 2;
     if (length > static_cast<uint64_t>(file.size) - offset) return 3;
-    for (uint32_t done = 0; done < length;) {
-        const ssize_t n = read(file.fd, to + done, length - done);
-        if (n <= 0) return 3;
-        done += static_cast<uint32_t>(n);
+    const uint64_t end = offset + length;
+    const uint32_t ahead = AheadBytes();
+
+    uint64_t at = offset;
+    bool good = true, card = false;
+    while (at < end) {
+        const Piece* have = nullptr;
+        for (const Piece& p : file.pieces) if (at >= p.start && at < p.End()) { have = &p; break; }
+        if (have != nullptr) {
+            const size_t n = static_cast<size_t>(std::min(end, have->End()) - at);
+            std::memcpy(to + (at - offset), have->data.data() + (at - have->start), n);
+            at += n;
+        } else if (file.busy && file.fetching == file.Next() && at >= file.fetching && at < file.fetching + file.fetchingSize) {
+            g_done.wait(lock); // on its way
+        } else {
+            lock.unlock();
+            good = ReadCard(file.fd, at, static_cast<uint32_t>(end - at), to + (at - offset));
+            lock.lock();
+            card = true;
+            break;
+        }
     }
-    const u64 end = armGetSystemTick();
-    g_lastReadTick.store(end, std::memory_order_relaxed);
-    const double ms = armTicksToNs(end - start) / 1e6;
+    if (!good) return 3;
+    if (!card && length != 0) ++g_ahead;
+    static const bool check = kartpad_opt("read_ahead_check", 0) != 0;
+    if (check && !card) {
+        std::vector<uint8_t> again(length);
+        lock.unlock();
+        const bool same = ReadCard(file.fd, offset, length, again.data()) && std::memcmp(again.data(), to, length) == 0;
+        lock.lock();
+        if (!same && ++g_wrong <= 20) std::printf("[disc] READ AHEAD WRONG: %s at %llu, %u bytes\n", path.c_str(), static_cast<unsigned long long>(offset), length);
+    }
+
+    if (ahead != 0) {
+        static const bool started = [] { std::thread(Reader).detach(); return true; }();
+        (void)started;
+        const bool onwards = offset == file.lastEnd || !card;
+        const uint64_t known = file.Next();
+        if (card && !(at >= (file.pieces.empty() ? known : file.pieces.front().start) && end <= known)) {
+            // Somewhere else: start again behind this read.
+            file.pieces.clear();
+            file.nextStart = end;
+            ++file.turn;
+        }
+        while (!file.pieces.empty() && file.pieces.front().End() + kPiece <= offset) {
+            file.nextStart = file.pieces.front().End();
+            file.pieces.pop_front();
+        }
+        file.wantEnd = std::min<uint64_t>(static_cast<uint64_t>(file.size), end + (onwards ? ahead : std::min(ahead, kPiece)));
+        file.lastEnd = end;
+        if (file.Next() < file.wantEnd) g_work.notify_one();
+    }
+
+    const u64 now = armGetSystemTick();
+    const double ms = armTicksToNs(now - start) / 1e6;
     if (ms > 100.0) std::printf("[disc] slow read: %.1f ms for %u KB of %s\n", ms, (length + 1023) / 1024,
                                 path.substr(path.find_last_of('/') + 1).c_str());
     g_ms += ms;
@@ -109,10 +227,11 @@ bool prime_switch_list_files(const std::string& root, std::vector<std::pair<std:
 void prime_switch_disc_report() {
     std::lock_guard lock(g_mutex);
     if (g_count == 0) return;
-    std::printf("[disc] %u reads, %llu KB, %.1f ms in all, longest %.1f ms:", g_count, static_cast<unsigned long long>(g_bytes >> 10), g_ms, g_worst);
+    std::printf("[disc] %u reads (%u ahead), %llu KB, %.1f ms in all, longest %.1f ms:", g_count, g_ahead,
+                static_cast<unsigned long long>(g_bytes >> 10), g_ms, g_worst);
     for (const auto& [name, kb] : g_read) std::printf(" %s %u", name.c_str(), kb);
     std::printf("\n");
     g_read.clear();
-    g_bytes = 0; g_count = 0; g_ms = g_worst = 0;
+    g_bytes = 0; g_count = g_ahead = 0; g_ms = g_worst = 0;
 }
 #endif

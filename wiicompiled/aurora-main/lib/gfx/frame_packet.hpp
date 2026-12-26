@@ -5,6 +5,7 @@
 #include "tex_palette_conv.hpp"
 #include "texture.hpp"
 
+#include <atomic>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -207,6 +208,14 @@ enum class FrameOpType : uint8_t {
   Readback,
 };
 
+// A part of this frame's storage that later frames read from the kept area. `done` is set once the copy is encoded.
+struct KeptCopy {
+  uint32_t source = 0;
+  uint32_t destination = 0;
+  uint32_t size = 0;
+  std::shared_ptr<std::atomic<bool>> done;
+};
+
 struct FrameOp {
   FrameOpType type = FrameOpType::RenderPass;
   uint32_t index = 0;
@@ -216,11 +225,14 @@ struct FrameOp {
   ReadbackTask* readbackTask = nullptr;
   StagingHighWater highWater;
   std::vector<const TextureUpload*> textureUploads;
+  std::vector<KeptCopy> keptCopies;
 };
 
 using RenderPassList = std::deque<RenderPass>;
 
 struct FramePacket {
+  // Not yet handed to an op. The recording thread only: ops are encoded while the frame is still being recorded.
+  std::vector<KeptCopy> keptCopies;
   RenderPassList renderPasses;
   std::deque<TextureCopy> textureCopies;
   std::deque<EncoderTask> encoderTasks;

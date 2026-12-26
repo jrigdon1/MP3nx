@@ -95,6 +95,11 @@ void finish_draw() noexcept;
 
 // Makes commands written so far available to the FIFO processor.
 void publish() noexcept;
+// After a complete ready-made mesh command: publishes once enough has been written. publish_batched hands over the rest
+// before the producer goes idle, and only up to the end of the last such command: behind it a draw may still be being
+// written, vertex by vertex.
+void publish_batch() noexcept;
+void publish_batched() noexcept;
 
 using DrawSyncCallback = void (*)(uint16_t);
 DrawSyncCallback set_draw_sync_callback(DrawSyncCallback callback) noexcept;

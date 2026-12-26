@@ -298,7 +298,19 @@ public:
 
   template <typename T>
   void append(const T& obj) {
+    // Uniform blocks are built from dozens of small pieces: with room left, a copy of known size.
+    if (m_data != nullptr && sizeof(T) <= m_capacity - m_length) {
+      std::memcpy(m_data + m_length, &obj, sizeof(T));
+      m_length += sizeof(T);
+      return;
+    }
     append(&obj, sizeof(T));
+  }
+
+  // Room the caller fills itself; holds stale bytes until then.
+  void append_uninitialized(size_t size) {
+    resize(m_length + size, false);
+    m_length += size;
   }
 
   void append_zeroes(size_t size) {

@@ -1250,6 +1250,12 @@ PipelineRef find_pipeline(const clear::PipelineConfig& config, const RenderTarge
                           blocking ? PipelinePriority::Blocking : PipelinePriority::Normal);
 }
 
+bool pipeline_ready(PipelineRef ref) noexcept {
+  std::lock_guard lock{g_pipelineMutex};
+  const auto it = g_pipelines.find(ref);
+  return it != g_pipelines.end() && it->second.main;
+}
+
 PipelineRef find_pipeline(const gx::PipelineConfig& config, const RenderTargetLayout& layout, bool blocking) {
   remember_pipeline_config(ShaderType::GX, config, current_frame(), false);
   return resolve_pipeline(ShaderType::GX, config, layout,

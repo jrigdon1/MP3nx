@@ -885,6 +885,13 @@ private:
 
 inline Tracker g_tracker;
 
+#if defined(RECOMP_GAME_PRIME3)
+// Prime 3 has neither GXGetVtxDesc nor GXGetVtxAttrFmt (prime3_sdk_map.inc: address 0), so nobody reads this copy, while
+// keeping it cost the game thread a look at every byte it writes to the gather pipe and at every display list. Off:
+// all hooks ask here first, and CurrentVtxTables waits for the worker instead.
+constexpr bool OnGameThread() { return false; }
+#else
 inline bool OnGameThread() { return !GxWorker::OnWorker(); }
+#endif
 
 } // namespace GxVtxShadow

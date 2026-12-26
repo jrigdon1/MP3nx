@@ -28,6 +28,7 @@
 #if defined(__SWITCH__)
 extern "C" void prime_switch_watch_me(const char* name);
 #endif
+extern "C" void prime_perf_thread(int slot); // runtime/src/perf_stats.cpp: this thread's processor time in the log
 
 namespace aurora::thread {
 namespace {
@@ -266,6 +267,8 @@ SDL_ThreadPriority to_sdl_priority(Priority priority) noexcept {
 }
 
 void set_thread_name(const std::string& name) noexcept {
+  if (name == "Aurora FIFO processor") prime_perf_thread(0);
+  if (name == "Aurora render worker") prime_perf_thread(1);
 #if defined(_WIN32)
   const int length = MultiByteToWideChar(CP_UTF8, 0, name.data(), static_cast<int>(name.size()), nullptr, 0);
   if (length <= 0) {

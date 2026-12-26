@@ -5,7 +5,11 @@
 #include "gx_dl_cache.h"
 #include "isa/big_endian.h"
 
+#include <dolphin/gx/GXAurora.h>
+
+#include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <new>
 #include <optional>
 #include <unordered_map>
@@ -463,6 +467,29 @@ static HleGxVertexStateSnapshot CaptureGxVertexStateForCpWrites(const std::vecto
     return snapshot;
 }
 
+// perf.cfg `ready_meshes` 1 (PC: PRIME_READY_MESHES=1): display lists that only draw are joined once into a ready-made
+// mesh (AuroraMeshCreate) instead of being read primitive by primitive in every frame. On by default since build 49.
+#if defined(__SWITCH__)
+extern "C" int kartpad_opt(const char* key, int fallback);
+#endif
+static bool ReadyMeshes() {
+    static const bool on = [] {
+#if defined(__SWITCH__)
+        const bool wanted = kartpad_opt("ready_meshes", 1) != 0;
+#else
+        const char* text = std::getenv("PRIME_READY_MESHES");
+        const bool wanted = text == nullptr || text[0] != '0';
+#endif
+        std::printf("[meshes] ready-made meshes %s\n", wanted ? "on" : "off");
+        return wanted;
+    }();
+    return on;
+}
+
+struct DlMeshDeleter {
+    void operator()(AuroraMesh* mesh) const { AuroraMeshRelease(mesh); }
+};
+
 struct DlScanCacheEntry {
     std::array<uint32_t, GX_VA_MAX_ATTR> maxIdx{};
     std::array<bool, GX_VA_MAX_ATTR> sawIdx{};
@@ -493,6 +520,13 @@ struct DlScanCacheRecord {
     DlScanCacheEntry result{};
     std::vector<DlCpWrite> cpWrites{};
     std::vector<uint8_t> stream{};
+    // The list as a ready-made mesh, made at its third use; a list that cannot be one is not tried again.
+    mutable std::unique_ptr<AuroraMesh, DlMeshDeleter> mesh{};
+    mutable uint8_t meshUses = 0;
+    // The arrays the list indexes and how far, for ArraysAlreadyApplied. -1: not worked out yet.
+    struct ArrayNeed { uint8_t attr; uint32_t last; uint32_t elemSize; };
+    mutable std::array<ArrayNeed, 12> arrayNeeds{};
+    mutable int8_t arrayNeedCount = -1;
 };
 
 using DlScanCacheState = GxDisplayListScanCache::BoundedCache<DlScanCacheRecord>;
@@ -798,6 +832,19 @@ struct DlInterpretVisitor {
     }
 };
 
+// The mesh to draw instead of a cached list that needs no flattening, or null.
+static AuroraMesh* ReadyMeshFor(const DlScanCacheRecord& record) {
+    constexpr uint8_t kMakeAt = 3;
+    if (record.meshUses < kMakeAt && ++record.meshUses == kMakeAt) {
+        const auto& r = record.result;
+        if (!r.dlVtxFmtMixed && !r.dlHasCpWrites && r.dlVtxFmt < GX_MAX_VTXFMT) {
+            record.mesh.reset(AuroraMeshCreate(record.stream.data(), static_cast<uint32_t>(record.stream.size()),
+                                               CalcDLVertexSize(r.dlVtxFmt)));
+        }
+    }
+    return record.mesh.get();
+}
+
 static void ParseDisplayList(const uint8_t* data, uint32_t nbytes) {
     DlInterpretVisitor visitor;
     WalkDisplayList(data, nbytes, visitor, 0);
@@ -984,6 +1031,9 @@ struct AppliedArrayState {
 static std::array<AppliedArrayState, GX_VA_MAX_ATTR> s_appliedArrays{};
 // Guest address behind each applied array (display-list path only), to recognise the same array growing.
 static std::array<uint32_t, GX_VA_MAX_ATTR> s_appliedGuestBase{};
+// What was applied for that base, and the largest range known of it (s_arraySpans).
+static std::array<const void*, GX_VA_MAX_ATTR> s_appliedGuestData{};
+static std::array<uint32_t, GX_VA_MAX_ATTR> s_appliedKnownSpan{};
 // Largest range any display list has used of each array (by guest base). Returning to an array asks for the same
 // size each time, so aurora can reuse the copy it uploaded earlier in the frame.
 static std::array<std::unordered_map<uint32_t, uint32_t>, GX_VA_MAX_ATTR> s_arraySpans;
@@ -994,7 +1044,19 @@ static std::array<std::unordered_map<uint32_t, uint32_t>, GX_VA_MAX_ATTR> s_arra
 static bool s_appliedVtxStateMatchesHle = false;
 static uint32_t s_appliedVtxStateGeneration = 0;
 
+// Display list after display list uses one vertex layout. While neither the guest's state (its generation) nor
+// aurora's registers have changed since the last complete check, checking all 26 attributes again finds nothing.
+struct AppliedLayoutMemo {
+    bool descValid = false;
+    uint32_t descGeneration = 0;
+    uint64_t descRegs = 0;
+    std::array<bool, 8> fmtValid{};
+    std::array<uint32_t, 8> fmtGeneration{};
+};
+static AppliedLayoutMemo s_layoutMemo;
+
 static void InvalidateAppliedAuroraState() {
+    s_layoutMemo = {};
     s_appliedVtxDescValid = false;
     s_appliedVtxAttrFmtValid = false;
     s_appliedVtxStateMatchesHle = false;
@@ -1055,6 +1117,10 @@ static bool AuroraVtxDescMatchesLive(GXAttr attr, GXAttrType expected) {
 
 static void ApplyAuroraVtxDesc() {
     const bool hadValidState = s_appliedVtxDescValid;
+    if (hadValidState && s_layoutMemo.descValid && s_layoutMemo.descGeneration == g_hleGxState.vtxStateGeneration &&
+        s_layoutMemo.descRegs == AuroraGetVtxDescRegs()) {
+        return;
+    }
     if (!hadValidState) {
         s_appliedVtxStateMatchesHle = false;
     }
@@ -1075,6 +1141,9 @@ static void ApplyAuroraVtxDesc() {
         }
     }
     s_appliedVtxDescValid = true;
+    s_layoutMemo.descValid = true;
+    s_layoutMemo.descGeneration = g_hleGxState.vtxStateGeneration;
+    s_layoutMemo.descRegs = AuroraGetVtxDescRegs();
 }
 
 // Size of one element of the guest array an indexed attribute reads from. An
@@ -1088,6 +1157,9 @@ static uint32_t GetIndexedAttrElementSizeBytes(GXAttr attr, const VtxAttrFmt& fm
 
 static void ApplyAuroraVtxAttrFmt(GXVtxFmt fmt) {
     const bool hadValidState = s_appliedVtxAttrFmtValid;
+    if (hadValidState && s_layoutMemo.fmtValid[fmt] && s_layoutMemo.fmtGeneration[fmt] == g_hleGxState.vtxStateGeneration) {
+        return;
+    }
     // Rows other than `fmt` keep their contents and every write below copies
     // g_hleGxState, so an already-matching mirror still matches. Only the rebuild
     // from an invalidated mirror leaves the untouched rows divergent.
@@ -1105,6 +1177,8 @@ static void ApplyAuroraVtxAttrFmt(GXVtxFmt fmt) {
         s_appliedVtxAttrFmt[fmt][attr] = f;
     }
     s_appliedVtxAttrFmtValid = true;
+    s_layoutMemo.fmtValid[fmt] = true;
+    s_layoutMemo.fmtGeneration[fmt] = g_hleGxState.vtxStateGeneration;
 }
 
 static void ApplyAuroraVtxAttrFmtAll() {
@@ -1198,11 +1272,13 @@ static bool ApplyAuroraArraysForDisplayList(const std::array<uint32_t, GX_VA_MAX
             if (spans.size() > 4096) spans.clear(); // bases from levels long gone
             uint32_t& known = spans[arr.base];
             known = std::max(known, span);
+            s_appliedKnownSpan[attr] = known;
             if (known > span && Memory::Contains(arr.base, known)) span = known;
         }
         if (!needsPack && s_appliedGuestBase[attr] == arr.base) {
             if (const auto it = s_arraySpans[attr].find(arr.base); it != s_arraySpans[attr].end()) {
                 it->second = std::max(it->second, usedSpan);
+                s_appliedKnownSpan[attr] = it->second;
             }
         }
         const uint8_t* hostPtr = ResolveDisplayListArray(arr.base, span);
@@ -1216,6 +1292,7 @@ static bool ApplyAuroraArraysForDisplayList(const std::array<uint32_t, GX_VA_MAX
         if (!needsPack) {
             ApplyAuroraArrayIfChanged(gxAttr, hostPtr, span, static_cast<uint8_t>(arr.stride));
             s_appliedGuestBase[attr] = arr.base;
+            s_appliedGuestData[attr] = hostPtr;
             continue;
         }
         auto& packed = s_packedArrays[attr][++s_packedArrayCursor[attr] & 1u];
@@ -1226,6 +1303,36 @@ static bool ApplyAuroraArraysForDisplayList(const std::array<uint32_t, GX_VA_MAX
         ApplyAuroraArrayIfChanged(gxAttr, packed.data(), static_cast<uint32_t>(packed.size()), static_cast<uint8_t>(elemSize));
     }
     return ok;
+}
+
+// Surface after surface draws from the same arrays: true when aurora already has all the ranges this list needs, so that
+// ApplyAuroraArraysForDisplayList would change nothing.
+static bool ArraysAlreadyApplied(const DlScanCacheRecord& record) {
+    const auto& r = record.result;
+    if (record.arrayNeedCount < 0) {
+        if (r.dlVtxFmtMixed || r.dlVtxFmt >= GX_MAX_VTXFMT) return false;
+        int count = 0;
+        for (int attr = 0; attr < 26; ++attr) {
+            const GXAttrType type = g_hleGxState.vtxDesc[attr];
+            if ((type != GX_INDEX8 && type != GX_INDEX16) || !r.sawIdx[attr]) continue;
+            const uint32_t size = GetIndexedAttrElementSizeBytes(static_cast<GXAttr>(attr), g_hleGxState.vtxAttrFmt[r.dlVtxFmt][attr]);
+            if (size == 0 || count == static_cast<int>(record.arrayNeeds.size())) return false;
+            record.arrayNeeds[count++] = {static_cast<uint8_t>(attr), r.maxIdx[attr], size};
+        }
+        record.arrayNeedCount = static_cast<int8_t>(count);
+    }
+    for (int i = 0; i < record.arrayNeedCount; ++i) {
+        const auto& need = record.arrayNeeds[i];
+        const auto& arr = g_hleGxState.vtxArray[need.attr];
+        const auto& applied = s_appliedArrays[need.attr];
+        const uint32_t span = need.last * arr.stride + need.elemSize;
+        if (arr.base == 0 || arr.stride == 0 || arr.stride > 0xffu || s_appliedGuestBase[need.attr] != arr.base ||
+            !applied.valid || applied.data != s_appliedGuestData[need.attr] || applied.stride != arr.stride ||
+            span > applied.size || span > s_appliedKnownSpan[need.attr]) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static bool ApplyAuroraIndexedXFArraysForDisplayList(const std::array<uint32_t, GX_VA_MAX_ATTR>& maxXfIdx,
@@ -1443,13 +1550,20 @@ static void CallDisplayList(uint32_t listAddr, uint32_t nbytes, bool trackShadow
             if (scanOk) {
                 ApplyAuroraVtxDesc();
                 ApplyAuroraVtxAttrFmtForDisplayList(dlVtxFmt, dlVtxFmtMixed);
-                arraysOk = ApplyAuroraArraysForDisplayList(maxIdx, sawIdx, dlVtxFmt, dlVtxFmtMixed);
+                arraysOk = (cached != nullptr && ArraysAlreadyApplied(*cached)) ||
+                           ApplyAuroraArraysForDisplayList(maxIdx, sawIdx, dlVtxFmt, dlVtxFmtMixed);
                 xfOk = ApplyAuroraIndexedXFArraysForDisplayList(maxXfIdx, maxXfBytes, sawXfIdx);
                 applyOk = arraysOk && xfOk;
             }
             if (applyOk) {
                 GXMarkFrameWork();
-                GXCallDisplayList(cached ? cached->stream.data() : bytes.Data(), nbytes);
+                AuroraMesh* const mesh = cached != nullptr && ReadyMeshes() ? ReadyMeshFor(*cached) : nullptr;
+                if (mesh != nullptr) {
+                    GXCallMesh(mesh);
+                    if (!GxWorker::OnWorker()) AuroraPublishMeshes();
+                } else {
+                    GXCallDisplayList(cached ? cached->stream.data() : bytes.Data(), nbytes);
+                }
 
                 SyncAppliedVtxStateFromHleReal();
                 return;

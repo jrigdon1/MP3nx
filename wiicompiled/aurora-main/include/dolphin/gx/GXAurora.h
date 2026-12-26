@@ -105,6 +105,12 @@ extern "C" {
  */
 #define GX_AURORA_DRAW_INDEXED 0x0041
 
+/**
+ * Draws a ready-made mesh (AuroraMesh) made from a display list: u64 pointer. The command holds a reference, which the
+ * FIFO processor gives back.
+ */
+#define GX_AURORA_DRAW_MESH 0x0044
+
 /** Sets whether subsequent draws wait for pipeline compilation. Followed by a u8 boolean. */
 #define GX_AURORA_SET_DRAWS_BLOCKING 0x0042
 
@@ -346,6 +352,24 @@ GXBool AuroraReadbackCaptureCopies(AuroraReadbackStream stream, const AuroraRead
  * whose size doesn't match its result is not found (and logged).
  */
 GXBool AuroraReadbackGet(AuroraReadbackStream stream, AuroraReadbackDest* dests, u32 count);
+
+/**
+ * Ready-made meshes: the strips, fans, quads and triangles of a display list joined once into one vertex and one index
+ * block. AuroraMeshCreate returns NULL for a list with anything else in it (register writes, lines, several vertex
+ * formats) or without a usable triangle; such a list has to go through GXCallDisplayList. The vertex data stays as the
+ * guest wrote it. GXCallMesh draws like GXCallDisplayList with the same list.
+ */
+typedef struct AuroraMesh AuroraMesh;
+AuroraMesh* AuroraMeshCreate(const void* list, u32 nbytes, u32 vertexSize);
+u32 AuroraMeshBytes(const AuroraMesh* mesh);
+void AuroraMeshRelease(AuroraMesh* mesh);
+void GXCallMesh(AuroraMesh* mesh);
+
+/** Hands the meshes GXCallMesh has left waiting to the FIFO processor (nothing written after the last of them). */
+void AuroraPublishMeshes(void);
+
+/** The live vertex descriptor registers (what GXGetVtxDesc decodes), to see at once whether anything changed them. */
+u64 AuroraGetVtxDescRegs(void);
 
 #if __cplusplus
 }

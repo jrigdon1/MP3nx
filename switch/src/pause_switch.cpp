@@ -100,6 +100,100 @@ void Watch(int limitMs) {
 }
 }
 
+// perf.cfg `draw_prof` 1: where the game and the drawing threads (gx-worker, fifo, render) spend their processor time. Each is stopped
+// for an instant about 300 times a second; every 20 seconds (`draw_prof N`: N) and when the game is closed the counts go to the log as "[dp]" lines
+// (switch/drawprof.py reads them), eight times at most. Only for measuring: off by default.
+namespace {
+constexpr u32 kDrawSlots = 1u << 15; // the game thread is spread over some 3000 functions
+struct DrawSlot { u32 pc, lr, n; };
+DrawSlot g_drawSlots[4][kDrawSlots];
+
+// The game thread's call chains: its own time is spread over thousands of functions, so who called them matters.
+constexpr u32 kChainDepth = 24, kChainMost = 1500;
+u32 g_chains[kChainMost][kChainDepth];
+std::atomic<bool> g_drawProfEnd{false}, g_drawProfRuns{false};
+
+void DrawProfile(int seconds) {
+    svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2B);
+    svcSetThreadCoreMask(CUR_THREAD_HANDLE, 2, 0b101);
+    constexpr const char* kNames[4] = {"gx-worker", "fifo", "render", "game"};
+    static char line[1024];
+    static u64 stack[512];
+    const volatile int* frames = &g_gxFrameCount;
+    u32 looks = 0, tick = 0, chains = 0, pictures = 0, slow = 0;
+    int reports = 0, last = *frames;
+    u64 since = armGetSystemTick(), frameAt = since;
+    for (;;) {
+        svcSleepThread(3'100'000 + (++tick * 7919 % 97) * 4000); // uneven, so it cannot beat with the frame rate
+        ++looks;
+        if (const int now = *frames; now != last) {
+            const u64 t = armGetSystemTick();
+            if (armTicksToNs(t - frameAt) > 42'000'000ull) ++slow; // more than two retraces
+            ++pictures;
+            frameAt = t;
+            last = now;
+        }
+        for (u32 i = 0; i < g_threads.size(); ++i) {
+            if (!(g_ready.load() >> i & 1)) continue;
+            int which = -1;
+            for (int k = 0; k < 4; ++k) if (std::strcmp(g_threads[i].name, kNames[k]) == 0) which = k;
+            if (which < 0 || R_FAILED(svcSetThreadActivity(g_threads[i].handle, ThreadActivity_Paused))) continue;
+            ThreadContext ctx;
+            const Result rc = svcGetThreadContext3(&ctx, g_threads[i].handle);
+            size_t words = 0;
+            if (R_SUCCEEDED(rc) && which == 3 && (tick & 3) == 0 && chains < kChainMost && ctx.sp < g_threads[i].top) {
+                words = std::min<size_t>((g_threads[i].top - ctx.sp) / 8, 512);
+                std::memcpy(stack, reinterpret_cast<const void*>(ctx.sp), words * 8);
+            }
+            svcSetThreadActivity(g_threads[i].handle, ThreadActivity_Runnable);
+            if (R_FAILED(rc)) continue;
+            const u64 at = ctx.pc.x - reinterpret_cast<u64>(_start), from = ctx.lr - reinterpret_cast<u64>(_start);
+            const u32 pc = at < kTextEnd ? static_cast<u32>(at) : 0, lr = from < kTextEnd ? static_cast<u32>(from) : 0;
+            u32 slot = (pc * 2654435761u ^ lr * 40503u) >> 17;
+            for (int tries = 0; tries < 64; ++tries, slot = (slot + 1) & (kDrawSlots - 1)) {
+                DrawSlot& d = g_drawSlots[which][slot];
+                if (d.n == 0) d = {pc, lr, 0};
+                if (d.pc == pc && d.lr == lr) { ++d.n; break; }
+            }
+            if (words != 0) {
+                u32* c = g_chains[chains++];
+                std::memset(c, 0, sizeof g_chains[0]);
+                u32 n = 0, ret;
+                c[n++] = pc;
+                if (IsReturnAddress(ctx.lr, &ret)) c[n++] = ret;
+                for (size_t w = 0; w < words && n < kChainDepth; ++w) if (IsReturnAddress(stack[w], &ret)) c[n++] = ret;
+            }
+        }
+        const bool end = g_drawProfEnd.load();
+        const u64 ns = armTicksToNs(armGetSystemTick() - since);
+        if (!end && ns < static_cast<u64>(seconds) * 1'000'000'000ull) continue;
+        // Only stretches where one picture in ten or more came late are written out (all of them with `draw_prof N`).
+        const bool write = seconds != 20 || (slow * 10 >= pictures && pictures > 60);
+        std::printf("[dp] %s, %u looks, %u of %u pictures late, %.0f s\n", write ? "begin" : "skipped", looks, slow, pictures, ns / 1e9);
+        for (int k = 0; k < 4; ++k) {
+            int n = 0;
+            for (DrawSlot& d : g_drawSlots[k]) {
+                if (write && d.n != 0) n += std::snprintf(line + n, sizeof line - n, " %x:%x:%x", d.pc >> 2, d.lr >> 2, d.n);
+                d = {};
+                if (n > 900) { std::printf("[dp] %d%s\n", k, line); n = 0; }
+            }
+            if (n) std::printf("[dp] %d%s\n", k, line);
+        }
+        for (u32 c = 0; write && c < chains; ++c) {
+            int n = 0;
+            for (const u32 a : g_chains[c]) if (a) n += std::snprintf(line + n, sizeof line - n, " %x", a >> 2);
+            std::printf("[dc]%s\n", line);
+        }
+        if (write) std::printf("[dp] end\n");
+        looks = chains = pictures = slow = 0;
+        if (write) ++reports;
+        if (end || reports == 8) { g_drawProfRuns = false; return; }
+        since = frameAt = armGetSystemTick();
+        last = *frames;
+    }
+}
+}
+
 // Called by a thread that should be watched; it has to live as long as the game. `name` is kept.
 extern "C" void prime_switch_watch_me(const char* name) {
     const u32 i = g_used.fetch_add(1);
@@ -114,4 +208,12 @@ extern "C" void prime_switch_watch_me(const char* name) {
 void PauseWatchStart() {
     const int ms = kartpad_opt("pause_ms", 100);
     if (ms > 0) std::thread(Watch, ms).detach();
+    if (const int s = kartpad_opt("draw_prof", 0); s > 0) { g_drawProfRuns = true; std::thread(DrawProfile, s == 1 ? 20 : s).detach(); }
+}
+
+// The game is being closed: let the recorder write what it has (half a second at most).
+void DrawProfileFinish() {
+    if (!g_drawProfRuns) return;
+    g_drawProfEnd = true;
+    for (int i = 0; i < 50 && g_drawProfRuns; ++i) svcSleepThread(10'000'000);
 }

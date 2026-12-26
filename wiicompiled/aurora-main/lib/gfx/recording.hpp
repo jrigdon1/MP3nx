@@ -2,6 +2,7 @@
 
 #include "types.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <span>
 #include <utility>
@@ -103,6 +104,11 @@ Range push_uniform(const T& data) {
   return push_uniform(reinterpret_cast<const uint8_t*>(&data), sizeof(T));
 }
 Range push_storage(const uint8_t* data, size_t length);
+// Copies a range push_storage returned in this frame to `destination` in the kept part of the storage buffer. Only
+// frames after this one may read it there, and only once `done` is true. Offsets for draws: kept_storage_offset.
+void keep_storage(Range range, uint32_t destination, std::shared_ptr<std::atomic<bool>> done);
+uint32_t kept_storage_offset(uint32_t destination) noexcept;
+uint32_t kept_storage_size() noexcept;
 template <typename T>
 Range push_storage(ArrayRef<T> data) {
   return push_storage(reinterpret_cast<const uint8_t*>(data.data()), data.size() * sizeof(T));
@@ -129,6 +135,8 @@ struct ResolveOptions {
   bool clampTop = false;
   bool clampBottom = false;
   bool persistent = false;
+  // Pixels read from the source, from the corner of the resolve rect; zero: the rect's own size. Clears use the rect.
+  Vec2<uint32_t> sampleSize{0, 0};
 };
 
 void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bool clearAlpha, bool clearDepth,

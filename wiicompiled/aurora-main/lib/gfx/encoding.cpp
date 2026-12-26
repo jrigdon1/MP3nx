@@ -276,6 +276,10 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
     const bool needsConversion = tex_copy_conv::needs_conversion(passInfo.resolveFormat);
     const bool needsScaling = dstSize.width != static_cast<uint32_t>(passInfo.resolveRect.width) ||
                               dstSize.height != static_cast<uint32_t>(passInfo.resolveRect.height);
+    // Padding columns can lie past the edge of the source, where only a shader read is clamped.
+    const auto& srcSize = passInfo.colorAttachments[SceneColorAttachmentIndex].size;
+    const bool pastEdge = passInfo.resolveRect.x + passInfo.resolveRect.width > static_cast<int32_t>(srcSize.width) ||
+                          passInfo.resolveRect.y + passInfo.resolveRect.height > static_cast<int32_t>(srcSize.height);
     const bool isDepth = gx::is_depth_format(passInfo.resolveFormat);
     if (isDepth && passInfo.msaaSamples > 1) {
       Log.fatal("Depth tex copies from multisampled EFB targets are not supported");
@@ -295,7 +299,7 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
         passInfo.resolveTarget->format == passInfo.colorAttachments[SceneColorAttachmentIndex].format;
     if (needsConversion) {
       tex_copy_conv::run(cmd, convReq);
-    } else if (needsScaling || needsOpaqueAlpha || !sameFormat || passInfo.resolveCopyFilterActive) {
+    } else if (needsScaling || pastEdge || needsOpaqueAlpha || !sameFormat || passInfo.resolveCopyFilterActive) {
       tex_copy_conv::blit(cmd, convReq);
     } else {
       const webgpu::gpu_prof::Zone zone{cmd, "EFB copy"};
@@ -399,6 +403,11 @@ void copy_staging_to_high_water(wgpu::CommandEncoder& cmd, FramePacket& frame, c
   copy_staging_buffer_range(cmd, frame, frame.copied.indices, highWater.indices, IndexStagingOffset, res.indexBuffer);
   copy_staging_buffer_range(cmd, frame, frame.copied.storage, highWater.storage, StorageStagingOffset,
                             res.storageBuffer);
+  for (const auto& kept : op.keptCopies) {
+    cmd.CopyBufferToBuffer(staging_buffer(frame.stagingBuffer), StorageStagingOffset + kept.source, res.storageBuffer,
+                           StorageBufferSize + kept.destination, AURORA_ALIGN(kept.size, 4));
+    kept.done->store(true, std::memory_order_release);
+  }
 
   if constexpr (UseTextureBuffer) {
     for (size_t i = frame.copied.textureUploadCount; i < op.textureUploads.size(); ++i) {

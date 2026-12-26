@@ -282,6 +282,31 @@ int64_t ThreadCpuTicks() noexcept {
 #endif
 }
 
+// The same for the drawing threads, which register themselves (prime_perf_thread): 0 the FIFO reader, 1 the encoder.
+constexpr const char* kDrawThreads[2] = {"fifo", "render"};
+#if defined(_WIN32)
+std::array<std::atomic<HANDLE>, 2> g_drawThreads{};
+#elif defined(__SWITCH__)
+std::array<std::atomic<Handle>, 2> g_drawThreads{};
+#endif
+std::array<int64_t, 2> g_drawThreadTicks{-1, -1};
+
+int64_t DrawThreadTicks(size_t i) noexcept {
+#if defined(_WIN32)
+    ULONG64 cycles = 0;
+    const HANDLE h = g_drawThreads[i].load(std::memory_order_acquire);
+    return h && QueryThreadCycleTime(h, &cycles) ? static_cast<int64_t>(cycles) : -1;
+#elif defined(__SWITCH__)
+    u64 ticks = 0;
+    const Handle h = g_drawThreads[i].load(std::memory_order_acquire);
+    return h && R_SUCCEEDED(svcGetInfo(&ticks, InfoType_ThreadTickCount, h, static_cast<u64>(-1)))
+               ? static_cast<int64_t>(armTicksToNs(ticks)) : -1;
+#else
+    (void)i;
+    return -1;
+#endif
+}
+
 // ThreadCpuTicks per millisecond over the window ending now, or 0 when not yet known.
 double TicksPerMs(Clock::time_point now) noexcept {
 #if defined(_WIN32)
@@ -340,6 +365,11 @@ void LogWindowExtras(Clock::time_point now) noexcept {
     } else if (gameMs >= 0) {
         RT_LOGF("perf", "cpu ms/frame: game %.3f\n", gameMs);
     }
+    double drawMs[2];
+    for (size_t i = 0; i < 2; ++i) drawMs[i] = CpuMsPerFrame(g_drawThreadTicks[i], DrawThreadTicks(i), ticksPerMs);
+    if (drawMs[0] >= 0 && drawMs[1] >= 0) {
+        RT_LOGF("perf", "drawing cpu ms/frame: %s %.3f %s %.3f\n", kDrawThreads[0], drawMs[0], kDrawThreads[1], drawMs[1]);
+    }
 }
 
 } // namespace
@@ -393,6 +423,21 @@ void AddWait(WaitSite site, Clock::duration wait) noexcept {
     }
 }
 
+} // namespace PerfStats
+
+// Called once by a drawing thread about itself (aurora lib/thread.cpp).
+extern "C" void prime_perf_thread(int slot) {
+    if (slot < 0 || slot > 1) return;
+#if defined(_WIN32)
+    HANDLE h = nullptr;
+    if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        PerfStats::g_drawThreads[slot].store(h, std::memory_order_release);
+#elif defined(__SWITCH__)
+    PerfStats::g_drawThreads[slot].store(threadGetCurHandle(), std::memory_order_release);
+#endif
+}
+
+namespace PerfStats {
 void OnGxWorkerFrame() noexcept {
     if (LoggingEnabled()) {
         g_gxWorkerCpuTicks.store(ThreadCpuTicks(), std::memory_order_relaxed);

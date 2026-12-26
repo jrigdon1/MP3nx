@@ -7,6 +7,10 @@ through Aurora (GX on WebGPU/Dawn) on deko3d.
 **This repository and the kit contain no game code or data.** You need your own disc image. Do not share the files
 the builder makes from it.
 
+> **Project status:** build 58 is my last major update for now. Bigger changes will wait until a full decompilation of
+> the game is complete, so that I can optimize the port better. Until then I will only be doing bug fixes and smaller
+> patches.
+
 ## Using it
 
 1. Download `Prime3NX-kit.zip` from the latest [release](../../releases) and extract it to a folder with no spaces in
@@ -21,12 +25,31 @@ See `README.txt` in the kit for controls and settings.
 
 ## What works
 
-- Tested on a real Switch from the start through Bryyo and into SkyTown, at 720p; aims at 30 fps, with a steady-30
-  option. Later areas are not tested yet.
-- Prime 4-style button layout (the prompts on screen still show the Wii buttons); motion gestures by tilting in handheld, Joy-Con motion docked.
+- Tested on a real Switch from the start through Bryyo and into SkyTown, at 720p and 30 fps. Later areas are not tested
+  yet.
+- **Languages:** English, German, French, Spanish and Italian, from the text on your own USA disc (voices stay English).
+- **Port options** (press − and + together): language, Joy-Con motion, aiming speed, and a page that shows what every
+  button does.
+- **Motion controls** with separate Joy-Cons: point the right one to aim and turn as on the Wii, flick and pull for the
+  Morph Ball jump and the Grapple Lasso. Handheld mode and controllers use a dual-stick layout.
+- **Miis from your Switch** on the Mii screen and the save slots, see below.
 - Saves, sound, scanning.
 
-Known issues: short stutters the first time each new shader or area is seen; occasional sound drops in heavy combat.
+### About the Miis
+
+The Switch has more hairstyles, face parts and colours than the Wii. The port tries to interpret each Mii and come as
+close to it as the game allows. Yours may not look quite right, but it is there: your own Miis come first in the list,
+before the six that are built into the game.
+
+### Texture packs
+
+Not implemented: larger images cost too much performance and memory on the Switch.
+
+### Known issues
+
+- Short stutters the first time each new shader or area is seen.
+- Big fights can drop below 30 fps, and sound can drop out briefly there.
+- The prompts on the screen still show the Wii's buttons.
 
 ## Source layout
 
