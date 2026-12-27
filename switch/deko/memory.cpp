@@ -78,6 +78,23 @@ std::mutex g_deferredMutex;
 std::vector<ImageAlloc> g_deferredImages;
 std::vector<DkMemBlock> g_deferredBlocks;
 
+// deko3d's CmdBuf::clear puts its used control chunks (1 KiB each) back on the free list, but links only the newest one: the
+// others of the frame are lost, one per frame or more (about 4 MiB a minute at 60 pictures a second; found 2026-12-26).
+// This joins the two lists first; clear then finds no used chunk. Offsets of the release library:
+// used list 0x20, free list 0x28; a chunk starts with the pointer to the next.
+void clear_cmdbuf(DkCmdBuf cmd) {
+    void**& used = *reinterpret_cast<void***>(reinterpret_cast<char*>(cmd) + 0x20);
+    void**& spare = *reinterpret_cast<void***>(reinterpret_cast<char*>(cmd) + 0x28);
+    if (used) {
+        void** last = used;
+        while (*last) last = static_cast<void**>(*last);
+        *last = spare;
+        spare = used;
+        used = nullptr;
+    }
+    dkCmdBufClear(cmd);
+}
+
 // The command buffer asks for memory during a frame (frame_begin feeds the first 64 KB): the next
 // 64 KB of this frame's slice, then the slot's overflow blocks.
 void add_cmd_memory(void*, DkCmdBuf cmd, size_t minReqSize) {
@@ -327,7 +344,7 @@ void frame_begin(uint64_t frame) {
     s.streamUsed = 0;
     // dkCmdBufClear rewinds to the start of the memory fed last (deko3d 0.5.0 keeps it), which belongs
     // to the previous frame: feed this slot's first chunk explicitly (as deko_examples' CCmdMemRing)
-    dkCmdBufClear(R.cmd);
+    clear_cmdbuf(R.cmd);
     dkCmdBufAddMemory(R.cmd, g_cmdMem, g_slot * kCmdSliceSize, kCmdChunk);
     list_start_barrier();
     s.cmdUsed = kCmdChunk;
