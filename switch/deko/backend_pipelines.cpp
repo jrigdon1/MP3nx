@@ -1,6 +1,10 @@
 // Native deko3d adapter, part 2: shader modules and render pipelines. A pipeline's WGSL stages
 // are translated (Tint) and compiled (uam) to native shaders, or found in the shader cache, and
 // its WebGPU state is converted to deko3d state. See backend_internal.h for the whole adapter.
+// The folder on the card: the Trilogy's, or prime3 for the standalone Prime 3 (switch/gen_runtime.py).
+#ifndef PRIME_FOLDER
+#define PRIME_FOLDER "primetrilogy"
+#endif
 #include "backend_internal.h"
 #ifdef COS_DK_DEBUG_LIB
 #include <sys/stat.h>
@@ -65,12 +69,12 @@ Stage compile(WGPUShaderModule module, WGPUStringView entry, ShaderStage stage) 
   s.slots = std::move(r.bindings);
   s.shader = shader_entry(stage, XXH3_64bits(r.glsl.data(), r.glsl.size()));
 #ifdef COS_DK_DEBUG_LIB
-  if (FILE *flag = fopen("sdmc:/switch/prime3/deko-capture.flag", "rb")) {
+  if (FILE *flag = fopen("sdmc:/switch/" PRIME_FOLDER "/deko-capture.flag", "rb")) {
     fclose(flag);
-    mkdir("sdmc:/switch/prime3/Logs/deko-capture", 0777);
+    mkdir("sdmc:/switch/" PRIME_FOLDER "/Logs/deko-capture", 0777);
     char path[192];
     for (const auto &item : {std::pair{"wgsl", &source}, std::pair{"glsl", &r.glsl}}) {
-      snprintf(path, sizeof path, "sdmc:/switch/prime3/Logs/deko-capture/shader-%016llx-%u.%s",
+      snprintf(path, sizeof path, "sdmc:/switch/" PRIME_FOLDER "/Logs/deko-capture/shader-%016llx-%u.%s",
                (unsigned long long)s.shader->glslHash, unsigned(stage), item.first);
       if (FILE *out = fopen(path, "wb")) {
         fwrite(item.second->data(), 1, item.second->size(), out);

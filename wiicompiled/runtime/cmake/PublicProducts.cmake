@@ -7,15 +7,15 @@
 # Per-game data the runtime reads but does not own. Kept out of the runtime
 # library so that library stays game-independent (and can be precompiled).
 set(MKW_GAME_DATA_SOURCES "")
-set(DATA_INIT_FILE "${MKW_RUNTIME_SOURCE_DIR}/../generated/data_sections_init.cpp")
-set(DATA_INIT_BLOB_ASM "${MKW_RUNTIME_SOURCE_DIR}/../generated/data_sections_init_blobs.S")
+set(DATA_INIT_FILE "${MKW_RUNTIME_SOURCE_DIR}/../../tmp/gen_${RECOMP_GAME}/data_sections_init.cpp")
+set(DATA_INIT_BLOB_ASM "${MKW_RUNTIME_SOURCE_DIR}/../../tmp/gen_${RECOMP_GAME}/data_sections_init_blobs.S")
 if(EXISTS "${DATA_INIT_FILE}")
     list(APPEND MKW_GAME_DATA_SOURCES "${DATA_INIT_FILE}")
 endif()
 # Crash-report symbolization table emitted by generate-data-init. The stub
 # (deliberately outside the globbed src/ tree so it is never picked up twice)
 # keeps link succeeding when the generated table has not been produced yet.
-set(GUEST_SYMBOL_TABLE_FILE "${MKW_RUNTIME_SOURCE_DIR}/../generated/guest_symbol_table.cpp")
+set(GUEST_SYMBOL_TABLE_FILE "${MKW_RUNTIME_SOURCE_DIR}/../../tmp/gen_${RECOMP_GAME}/guest_symbol_table.cpp")
 if(EXISTS "${GUEST_SYMBOL_TABLE_FILE}")
     list(APPEND MKW_GAME_DATA_SOURCES "${GUEST_SYMBOL_TABLE_FILE}")
 else()
@@ -207,6 +207,7 @@ function(mkw_configure_product target)
     target_include_directories(${target} PRIVATE
         "${MKW_RUNTIME_SOURCE_DIR}/include"
         "${MKW_RUNTIME_SOURCE_DIR}/src"
+        ${MKW_RUNTIME_SOURCE_DIR}/../../tmp/inc_${RECOMP_GAME}  # generated/RuntimeConfig.h of this program
         # Workspace root, so translator output is spelled "generated/<x>.h"
         # instead of a ../ chain whose depth depends on the includer.
         "${MKW_RUNTIME_SOURCE_DIR}/.."

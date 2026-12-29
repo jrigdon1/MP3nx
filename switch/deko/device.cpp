@@ -9,6 +9,10 @@
 // (switch/deko/aurora), submits along the way, and presents: the swapchain image cleared, the game's
 // picture (the picture callback: Aurora's EFB resampled and fitted) or the test pattern with
 // COS_DK_TEST_PATTERN=1, the fence, the submit and the present. One render thread records and submits.
+// The folder on the card: the Trilogy's, or prime3 for the standalone Prime 3 (switch/gen_runtime.py).
+#ifndef PRIME_FOLDER
+#define PRIME_FOLDER "primetrilogy"
+#endif
 #include <switch.h>
 #include <unistd.h>
 
@@ -496,11 +500,11 @@ bool capture_frame() {
     return false;
 #else
     static const bool enabled = [] {
-        FILE* flag = fopen("sdmc:/switch/prime3/deko-capture.flag", "rb");
+        FILE* flag = fopen("sdmc:/switch/" PRIME_FOLDER "/deko-capture.flag", "rb");
         if (!flag) return false;
         fclose(flag);
-        mkdir("sdmc:/switch/prime3/Logs", 0777);
-        mkdir("sdmc:/switch/prime3/Logs/deko-capture", 0777);
+        mkdir("sdmc:/switch/" PRIME_FOLDER "/Logs", 0777);
+        mkdir("sdmc:/switch/" PRIME_FOLDER "/Logs/deko-capture", 0777);
         dklog("pixel capture enabled: bounded readbacks at native frames 1, 2, 121, 601, 1801, 3601");
         return true;
     }();
@@ -557,7 +561,7 @@ void capture_image(const DkImageView& view, uint32_t width, uint32_t height,
         }
     }
     char path[192];
-    snprintf(path, sizeof path, "sdmc:/switch/prime3/Logs/deko-capture/frame-%04llu-%02u.ppm",
+    snprintf(path, sizeof path, "sdmc:/switch/" PRIME_FOLDER "/Logs/deko-capture/frame-%04llu-%02u.ppm",
              (unsigned long long)lastFrame, sequence);
     FILE* out = fopen(path, "wb");
     bool written = false;

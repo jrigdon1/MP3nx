@@ -32,6 +32,10 @@ extern "C" void PPC_TrapWord(uint32_t trapOptions, uint32_t lhs, uint32_t rhs)
     }
 }
 
+#if !defined(__SWITCH__)
+uint64_t g_testClock = 0; // tests of prime3_fast.cpp: the clock stands still while a step runs both ways
+#endif
+
 namespace {
 
 constexpr uint32_t kBroadwayPvr = 0x00087200u; // Known PVR value for Wii's Broadway CPU.
@@ -84,6 +88,9 @@ uint64_t InitialTimeBase()
 const uint64_t g_timeBaseOrigin = InitialTimeBase();
 
 uint64_t GetTimeBase() {
+#if !defined(__SWITCH__)
+    if (g_testClock != 0) return g_testClock;
+#endif
     const auto elapsed = std::chrono::steady_clock::now() - g_timeBaseStart;
     const auto nanoseconds =
         std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();

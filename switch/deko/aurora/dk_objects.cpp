@@ -243,7 +243,7 @@ Tex* make_texture(WGPUTexture handle, const WGPUTextureDescriptor& d) {
     swdk::image_tile_size_fix(m, f.compressed ? (t->height + f.blockH - 1) / f.blockH : t->height);
     DkImageLayout layout;
     dkImageLayoutInitialize(&layout, &m);
-    t->mem = swdk::image_alloc(uint32_t(dkImageLayoutGetSize(&layout)), dkImageLayoutGetAlignment(&layout));
+    t->mem = swdk::image_alloc(uint32_t(dkImageLayoutGetSize(&layout)), dkImageLayoutGetAlignment(&layout), render);
     dkImageInitialize(&t->image, &layout, t->mem.block, t->mem.offset);
     t->valid = true;
     count_usage(t, 1);

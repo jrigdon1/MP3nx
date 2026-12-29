@@ -31,6 +31,7 @@ constexpr uint64_t kSlice = 0x2000000;
 struct Object {
     Handle handle = INVALID_HANDLE;
     uint64_t size = 0;
+    void* heap = nullptr;    // the pages behind it
     void* process = nullptr; // set when the kernel has no shared memory for us (the Eden emulator)
 };
 std::mutex g_mutex;
@@ -90,8 +91,9 @@ Handle OwnProcess() {
 
 // Eden has no svcCreateSharedMemory. There, heap pages become process memory, which can be mapped any number of times.
 // Slower on a console than shared memory (no large blocks), so it is only the fallback.
-void* ProcessBacking(uint32_t guest, uint64_t size) {
+void* ProcessBacking(uint32_t guest, uint64_t size, void*& pages) {
     void* heap = memalign(0x10000, size);
+    pages = heap;
     if (!heap) Fail("allocating heap pages", guest, size, 0);
     virtmemLock();
     void* at = virtmemFindAslr(size, 0x10000);
@@ -176,7 +178,7 @@ void Initialize(const std::vector<RegionRequest>& regions) {
             if (fresh) {
                 const Result rc = shared ? svcCreateSharedMemory(&object.handle, size, Perm_Rw, Perm_Rw) : 0;
                 if (R_FAILED(rc)) Fail("svcCreateSharedMemory", guest, size, rc);
-                if (!shared) object.process = ProcessBacking(guest, size);
+                if (!shared) object.process = ProcessBacking(guest, size, object.heap);
                 object.size = size;
                 committed += size;
             }
@@ -205,5 +207,25 @@ void RegisterExecutableRange(uint32_t, uint32_t) {}
 FaultCounters Counters() { return {}; }
 void LogFaultSummary() noexcept {}
 bool HandleAccessViolation(void*, bool) noexcept { return false; }
+
+// Hand-over to the next program: everything Initialize mapped goes back to the system. Nothing may touch guest memory after this.
+void Release() {
+    for (const auto& r : g_regions)
+        for (uint64_t off = 0; off < r.size; off += kSlice) {
+            const Object& object = g_objects[{static_cast<int>(r.backing), BankOffset(r) + static_cast<uint32_t>(off)}];
+            uint8_t* at = gFlatGuestBase + r.base + off;
+            if (object.process) svcUnmapProcessMemory(at, OwnProcess(), reinterpret_cast<u64>(object.process), object.size);
+            else svcUnmapSharedMemory(object.handle, at, object.size);
+        }
+    for (const auto& [key, object] : g_objects) {
+        if (object.process) {
+            svcSetProcessMemoryPermission(OwnProcess(), reinterpret_cast<u64>(object.process), object.size, Perm_Rx);
+            const Result rc = svcUnmapProcessCodeMemory(OwnProcess(), reinterpret_cast<u64>(object.process), reinterpret_cast<u64>(object.heap), object.size);
+            if (R_FAILED(rc)) std::fprintf(stderr, "[mem] giving memory back: 0x%x\n", rc);
+        } else svcCloseHandle(object.handle);
+    }
+    g_regions.clear();
+}
 } // namespace GuestFlat
+void GuestMemoryRelease() { GuestFlat::Release(); }
 #endif

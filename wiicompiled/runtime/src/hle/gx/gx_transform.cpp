@@ -133,6 +133,9 @@ PPC_NATIVE_OVERRIDE_VOID(801730cc, GX__GetProjectionv_801730cc, (uint32_t pa), (
 // Matrix Loading
 // ============================================================================
 
+#if !defined(__SWITCH__)
+extern void (*g_gxTrace)(uint32_t kind, uint32_t a, uint32_t b); // gx_dl.cpp
+#endif
 static void LoadPosMtx(const void* raw, uint32_t id) {
     const auto mtx = GxStream::ReadBEF32Array<12>(raw);
     GxWorker::Run([mtx, id] { GXLoadPosMtxImm(mtx.data(), id); });
@@ -155,6 +158,9 @@ static bool IndexedMtxArray(uint32_t attr, uint32_t& base, uint32_t& stride) {
 }
 
 extern "C" void GX__LoadPosMtxIndx_8017315c(uint32_t mi, uint32_t id) {
+#if !defined(__SWITCH__)
+    if (g_gxTrace && !GxWorker::detail::t_onWorker) g_gxTrace(4, mi, id);
+#endif
     uint32_t base = 0, stride = 0;
     if (!IndexedMtxArray(GX_POS_MTX_ARRAY, base, stride)) {
         GX_DEFER_CALL(GX__LoadPosMtxIndx_8017315c, mi, id);
@@ -174,6 +180,9 @@ extern "C" void GX__LoadNrmMtxImm_80173188(uint32_t ma, uint32_t id) {
 PPC_NATIVE_OVERRIDE_VOID(80173188, GX__LoadNrmMtxImm_80173188, (uint32_t ma, uint32_t id), (ma, id));
 
 extern "C" void GX__LoadNrmMtxIndx3x3_801731e0(uint32_t mi, uint32_t id) {
+#if !defined(__SWITCH__)
+    if (g_gxTrace && !GxWorker::detail::t_onWorker) g_gxTrace(5, mi, id);
+#endif
     uint32_t base = 0, stride = 0;
     if (!IndexedMtxArray(GX_NRM_MTX_ARRAY, base, stride)) {
         GX_DEFER_CALL(GX__LoadNrmMtxIndx3x3_801731e0, mi, id);
@@ -190,6 +199,32 @@ extern "C" void GX__LoadNrmMtxIndx3x3_801731e0(uint32_t mi, uint32_t id) {
     }
 }
 PPC_NATIVE_OVERRIDE_VOID(801731e0, GX__LoadNrmMtxIndx3x3_801731e0, (uint32_t mi, uint32_t id), (mi, id));
+
+// Up to ten place and turn matrices at once, in one record for the worker (Prime 3's animated bodies, prime3_fast.cpp).
+extern "C" bool GxLoadMatrixSet(const uint16_t* index, const uint8_t* slot, uint32_t count) {
+    uint32_t base = 0, stride = 0, base2 = 0, stride2 = 0;
+    if (count > 10 || !IndexedMtxArray(GX_POS_MTX_ARRAY, base, stride) || !IndexedMtxArray(GX_NRM_MTX_ARRAY, base2, stride2) ||
+        base == 0 || stride == 0 || base2 == 0 || stride2 == 0) return false;
+    struct Set { uint32_t count; uint8_t slot[12]; float place[10][12], turn[10][12]; } set;
+    for (uint32_t i = 0; i < count; ++i) {
+        const void* a = GuestToHostPtr(base + index[i] * stride, 48);
+        const void* b = GuestToHostPtr(base2 + index[i] * stride2, 36);
+        if (!a || !b) return false;
+        const auto place = GxStream::ReadBEF32Array<12>(a);
+        const auto turn = GxStream::ReadBEF32Array<9>(b);
+        std::copy(place.begin(), place.end(), set.place[i]);
+        for (uint32_t r = 0; r < 3; ++r) { std::copy_n(turn.data() + 3 * r, 3, set.turn[i] + 4 * r); set.turn[i][4 * r + 3] = 0.0f; }
+        set.slot[i] = slot[i];
+    }
+    set.count = count;
+#if !defined(__SWITCH__)
+    if (g_gxTrace) { for (uint32_t i = 0; i < count; ++i) g_gxTrace(4, index[i], slot[i]); for (uint32_t i = 0; i < count; ++i) g_gxTrace(5, index[i], slot[i]); }
+#endif
+    GxWorker::Run([set] {
+        for (uint32_t i = 0; i < set.count; ++i) { GXLoadPosMtxImm(set.place[i], set.slot[i]); GXLoadNrmMtxImm(set.turn[i], set.slot[i]); }
+    });
+    return true;
+}
 
 extern "C" void GX__LoadTexMtxImm_80173234(uint32_t ma, uint32_t id, uint32_t t) {
     const bool threeRows = t == GX_MTX3x4;

@@ -18,6 +18,8 @@ struct DrawData {
   uint32_t indexCount;
   uint32_t instanceCount;
   uint32_t dstAlpha;
+  // For grouping repeated small objects (gfx/encoding.cpp): 1 solid with depth test and write, 2 see-through, 3 glow (added); 0 anything else.
+  uint32_t groupKind = 0;
 };
 
 constexpr uint32_t GXPipelineConfigVersion = 14;

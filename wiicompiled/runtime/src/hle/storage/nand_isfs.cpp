@@ -911,8 +911,8 @@ const uint32_t kIsfsHeapHandleGlobal = MKW_GADDR(80386784);    // ISFS heap hand
 const uint32_t kIsfsHeapBaseGlobal = MKW_GADDR(80386774);      // ISFS heap base address
 const uint32_t kIsfsHeapInitializedGlobal = MKW_GADDR(80386770);  // ISFS heap created flag
 // Mario Kart's flag is 0 until the heap exists. Prime 3's ISFS_OpenLib keeps a first-call flag instead: 1 until
-// the heap exists, then 0.
-#if defined(RECOMP_GAME_PRIME3)
+// the heap exists, then 0. The Trilogy's newer library is like Mario Kart's.
+#if defined(RECOMP_GAME_PRIME3) && !defined(RECOMP_TRILOGY)
 constexpr bool kIsfsHeapFlagIsFirstCall = true;
 #else
 constexpr bool kIsfsHeapFlagIsFirstCall = false;

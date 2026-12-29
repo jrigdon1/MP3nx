@@ -16,7 +16,16 @@
 // The generated code of a non-Mario Kart game must be compiled with the same define, or Mario Kart's call
 // catalog would send calls at Mario Kart addresses to graphics natives.
 
-#if defined(RECOMP_GAME_PRIME3)
+#if defined(RECOMP_TRILOGY)
+// One of the four programs on the Metroid Prime Trilogy disc (CMake: -DRECOMP_GAME=mp1, mp2, mp3 or fe). They share
+// Prime 3's engine and SDK, so RECOMP_GAME_PRIME3 is set as well; projects/<game>/include comes first in the include path.
+#if !defined(RECOMP_GAME_PRIME3)
+#error "RECOMP_TRILOGY needs RECOMP_GAME_PRIME3"
+#endif
+#include "game_facts.inc"
+#define RECOMP_GAME_IS_MKW 0
+#define RECOMP_GAME_TITLE RECOMP_TRILOGY_TITLE
+#elif defined(RECOMP_GAME_PRIME3)
 #define RECOMP_GAME_IS_MKW 0
 #define RECOMP_GAME_TITLE "Metroid Prime 3: Corruption"
 #else

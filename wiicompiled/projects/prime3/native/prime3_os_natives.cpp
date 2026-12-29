@@ -17,6 +17,8 @@
 #if !defined(RECOMP_GAME_PRIME3)
 #error "Prime 3 natives belong in a RECOMP_GAME=prime3 build"
 #endif
+extern "C" void Prime3_FastPicture(double workMs); // runtime/src/hle/prime3_fast.cpp
+#include "port_menu.h"
 #include <set>
 #include <chrono>
 #include <algorithm>
@@ -77,6 +79,7 @@ bool P3_DeliverGpuEvents(CpuContext* ctx); // prime3_gx_natives.cpp
 uint32_t VI_HLE_RetraceCount();
 #if defined(__SWITCH__)
 extern "C" int kartpad_opt(const char* key, int fallback);
+extern "C" void prime_switch_picture_sixty(int on, float workMs);
 extern "C" float prime_switch_gpu_ms();
 extern "C" int prime_switch_handheld();
 extern "C" unsigned prime_switch_cpu_mhz();
@@ -85,7 +88,7 @@ extern "C" unsigned prime_switch_cpu_mhz();
 // Even frames. Where a scene cannot be held at 60 frames a second, the game shows some for one retrace and some for
 // two, which looks worse than a steady 30. After a run of late frames every frame gets two retraces, until there has
 // been room for 60 for a while; a return that fails makes the next one wait longer. Switch only (perf.cfg `steady` 0:
-// off, 2: always 30 in handheld mode, which saves battery); PRIME_STEADY=1 tries it on the PC.
+// off, 2: always 30 in handheld mode, which saves battery; "60 fps" on the options screen comes before all of these); PRIME_STEADY=1 tries it on the PC.
 namespace {
 class EvenFrames {
 public:
@@ -93,11 +96,29 @@ public:
     uint32_t Next(uint32_t needed, double workMs) {
         static const bool on = [] {
 #if defined(__SWITCH__)
-            return kartpad_opt("steady", 1) != 0;
+            return true; // `steady 0` only sets what the options screen starts with
 #else
             return std::getenv("PRIME_STEADY") != nullptr;
 #endif
         }();
+        if (const bool unlocked = PortMenu::Get().fps60 != 0; unlocked != m_unlocked) { // may change while playing
+            m_unlocked = unlocked;
+            m_frames = m_late = 0;
+            m_wait = 90;
+            Change(!unlocked);
+        }
+#if defined(__SWITCH__)
+        prime_switch_picture_sixty(m_unlocked, static_cast<float>(workMs)); // the picture's size follows the limit
+#endif
+        if (m_unlocked) {
+            if (needed > 8) return 0;
+            ++m_pictures;
+            m_work += workMs;
+            if (needed > 1) ++m_missed;
+            if (needed > 1 && workMs < 15.0) ++m_notGame;
+            if (m_pictures == 600) Report();
+            return 0;
+        }
         if (!on) return 0;
 #if !defined(__SWITCH__)
         static const bool always = std::getenv("PRIME_STEADY")[0] == '2'; // 30 at all times, as on the Switch
@@ -109,7 +130,7 @@ public:
         if (needed > (m_steady ? 2u : 1u)) ++m_missed;
         if (m_pictures == 600) Report();
 #if defined(__SWITCH__)
-        static const int mode = kartpad_opt("steady", 1);
+        static const int mode = [] { const int v = kartpad_opt("steady", 1); return v == 0 ? 1 : v; }();
         if (mode == 2 && prime_switch_handheld()) return 2;
         // At the system's own 1020 MHz play never holds 60: every try at it was a second or so of uneven frames,
         // which the user saw as stutters. Only a faster processor (or `steady 3`) tries for 60.
@@ -158,9 +179,9 @@ public:
 private:
     void Report() {
         if (m_pictures != 0 && m_lines++ < 400)
-            std::printf("[pace] %s: %u pictures, game work %.1f ms each, %u too late\n", m_steady ? "30" : "60", m_pictures,
-                        m_work / m_pictures, m_missed);
-        m_pictures = m_missed = 0;
+            std::printf("[pace] %s: %u pictures, game work %.1f ms each, %u too late (%u with the game itself in time)\n", m_steady ? "30" : "60", m_pictures,
+                        m_work / m_pictures, m_missed, m_notGame);
+        m_pictures = m_missed = m_notGame = 0;
         m_work = 0;
     }
     void Change(bool steady) {
@@ -169,9 +190,9 @@ private:
         m_sinceChange = 0;
         if (m_lines++ < 400) std::printf("[pace] %s\n", steady ? "steady 30" : "up to 60");
     }
-    bool m_steady = false;
+    bool m_steady = false, m_unlocked = false;
     uint32_t m_frames = 0, m_late = 0, m_sinceChange = 1u << 20, m_wait = 90, m_lines = 0;
-    uint32_t m_pictures = 0, m_missed = 0;
+    uint32_t m_pictures = 0, m_missed = 0, m_notGame = 0;
     double m_work = 0;
 };
 }
@@ -205,6 +226,7 @@ struct LateFrames {
 extern "C" void Prime3_FrameEnd_803e9f78(CpuContext* ctx)
 {
     Prime3_LookFrame();
+
 #if defined(__SWITCH__)
     // Test aid, perf.cfg `test_slow N`: every picture takes N ms longer, as in a scene that is too heavy.
     static const int testSlow = kartpad_opt("test_slow", 0);
@@ -277,6 +299,7 @@ extern "C" void Prime3_FrameEnd_803e9f78(CpuContext* ctx)
     static uint32_t last = VI_HLE_RetraceCount();
     static LateFrames lateFrames;
     lateFrames.Add(workMs, msBusyUntil < 0 ? ms(t0, Clock::now()) : msBusyUntil, VI_HLE_RetraceCount() - last);
+    Prime3_FastPicture(workMs);
     const uint32_t retraces = even.Next(VI_HLE_RetraceCount() - last, workMs);
     for (int i = 0; i < 40 && VI_HLE_RetraceCount() - last < retraces; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));

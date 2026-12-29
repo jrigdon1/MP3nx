@@ -1,8 +1,18 @@
-// Start-up for Prime 3 on the Switch. The heap split (__libnx_initheap) follows KartPadNX's main_switch.cpp (GPL-3.0):
+// Start-up for the Trilogy's four programs on the Switch (PRIME_PROGRAM: fe, mp1, mp2, mp3). The heap split (__libnx_initheap) follows KartPadNX's main_switch.cpp (GPL-3.0):
 // a homebrew loader hands over nearly all memory as heap, which would leave none for guest RAM and the GPU.
+// The folder on the card: the Trilogy's, or prime3 for the standalone Prime 3 (switch/gen_runtime.py).
+#ifndef PRIME_FOLDER
+#define PRIME_FOLDER "primetrilogy"
+#endif
+#if defined(PRIME_STANDALONE)
+#define PRIME_TITLE "Metroid Prime 3"
+#else
+#define PRIME_TITLE "Metroid Prime Trilogy"
+#endif
 #include "../../wiicompiled/runtime/include/mii_convert.h"
 #include <filesystem>
 #include <vector>
+#include "handover_switch.h"
 #include "log_switch.h"
 #include "prof_switch.h"
 
@@ -35,6 +45,8 @@ void kartpad_sync_clang_tls(void);
 int PrimeRuntimeMain(int argc, char** argv);
 int kartpad_opt(const char* key, int fallback);
 
+u64 prime_heap_given = 0; // the heap's size as the loader made it, 0: it is still that (see HandoverSwitch::GiveHeapBack)
+
 void __libnx_initheap(void) {
     constexpr u64 kStep = 0x200000, kKeepFree = 1024ull << 20;
     void* addr = nullptr;
@@ -48,7 +60,10 @@ void __libnx_initheap(void) {
             region != 0 && region <= base) {
             const u64 top = (base + size - kKeepFree) & ~(kStep - 1);
             void* out = nullptr;
-            if (top > base + kStep && R_SUCCEEDED(svcSetHeapSize(&out, top - region))) size = top - base;
+            if (top > base + kStep && R_SUCCEEDED(svcSetHeapSize(&out, top - region))) {
+                prime_heap_given = (base + size - region + kStep - 1) & ~(kStep - 1);
+                size = top - base;
+            }
         }
     } else {
         u64 total = 0, used = 0;
@@ -199,7 +214,7 @@ extern "C" unsigned prime_switch_cpu_mhz() {
     return mhz.load();
 }
 
-static constexpr const char* kFolder = "sdmc:/switch/prime3";
+static constexpr const char* kFolder = "sdmc:/switch/" PRIME_FOLDER;
 
 // The card without Atmosphere's ams.mitm in between. libnx turns its file service session into a domain, so every read
 // and write goes through the mitm's threads, and those aborted twice (0xffe, svc result Cancelled) while the game was
@@ -240,7 +255,7 @@ static std::string DirectCard() {
 
 static int Stop(const char* text) {
     consoleInit(nullptr);
-    std::printf("Metroid Prime 3 \n\n%s\n\nPress + to exit.\n", text);
+    std::printf(PRIME_TITLE "\n\n%s\n\nPress + to exit.\n", text);
     PadState pad;
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&pad);
@@ -258,7 +273,7 @@ static int Stop(const char* text) {
 static void WriteMiis() {
     if (kartpad_opt("miis", 1) == 0) return;
     static_assert(sizeof(MiiCharInfo) == sizeof(MiiConvert::CharInfo));
-    const std::string folder = "sdmc:/switch/prime3/UserData/NAND/shared2/menu/FaceLib", path = folder + "/RFL_DB.dat";
+    const std::string folder = "sdmc:/switch/" PRIME_FOLDER "/UserData/NAND/shared2/menu/FaceLib", path = folder + "/RFL_DB.dat";
     if (FILE* old = std::fopen(path.c_str(), "rb")) {
         char mark[sizeof MiiConvert::kMark] = {};
         const bool ours = std::fseek(old, 0x1F1C8, SEEK_SET) == 0 && std::fread(mark, 1, sizeof mark, old) == sizeof mark &&
@@ -304,29 +319,44 @@ static void WriteMiis() {
     }
 }
 
+// Early constructor: the services and the card are open, no global object is made yet.
+__attribute__((constructor(102))) static void SayStarting() { LogStart("services open"); }
+
 int main(int, char**) {
     kartpad_sync_clang_tls();
+    LogStart("main");
+    HandoverSwitch::RememberMainThread();
     const AppletType type = appletGetAppletType();
     if (type != AppletType_Application && type != AppletType_SystemApplication) {
         return Stop("This needs the whole memory. Start the homebrew menu by holding R\nwhile opening an installed game, then start this again.");
     }
+    // After a hand-over the loader could not finish by itself the Trilogy was closed and opened again: straight on to the program it wanted.
+    if (std::strcmp(PRIME_PROGRAM, "fe") == 0) {
+        const std::string next = HandoverSwitch::Pending();
+        if (!next.empty() && next != "fe" && HandoverSwitch::SetNext(next.c_str())) {
+            LogStart("straight on to the game that did not start");
+            HandoverSwitch::GiveHeapBack();
+            return 0;
+        }
+    } else if (std::strcmp(PRIME_PROGRAM, "prime3") != 0) HandoverSwitch::Pending(); // here it is: nothing left to go on to
     struct stat st {};
-    if (stat("sdmc:/switch/prime3/disc/files", &st) != 0) {
-        return Stop("The game files are missing. They belong in\nsd:/switch/prime3/disc (with the folders files and sys in it).");
+    if (stat("sdmc:/switch/" PRIME_FOLDER "/disc/files", &st) != 0) {
+        return Stop("The game files are missing. They belong in\nsd:/switch/" PRIME_FOLDER "/disc (see the guide).");
     }
     chdir(kFolder);
     const std::string way = DirectCard(); // before the log is opened
-    // The last four logs stay as log_1.txt (the newest) to log_4.txt: starting again after a crash used to erase its log.
-    for (int i = 4; i > 0; --i) {
-        const std::string to = "sdmc:/switch/prime3/log_" + std::to_string(i) + ".txt";
-        const std::string from = i == 1 ? "sdmc:/switch/prime3/log.txt" : "sdmc:/switch/prime3/log_" + std::to_string(i - 1) + ".txt";
+    LogStart("card open");
+    // The last eight logs stay as log_1.txt (the newest) to log_8.txt (each program writes its own): starting again after a crash used to erase its log.
+    for (int i = 8; i > 0; --i) {
+        const std::string to = "sdmc:/switch/" PRIME_FOLDER "/log_" + std::to_string(i) + ".txt";
+        const std::string from = i == 1 ? "sdmc:/switch/" PRIME_FOLDER "/log.txt" : "sdmc:/switch/" PRIME_FOLDER "/log_" + std::to_string(i - 1) + ".txt";
         struct stat old {};
         if (stat(from.c_str(), &old) == 0) rename(from.c_str(), to.c_str());
     }
-    if (!LogOpen("sdmc:/switch/prime3/log.txt")) {
-        return Stop("Cannot write sd:/switch/prime3/log.txt.");
+    if (!LogOpen("sdmc:/switch/" PRIME_FOLDER "/log.txt")) {
+        return Stop("Cannot write sd:/switch/" PRIME_FOLDER "/log.txt.");
     }
-    std::printf("[switch] started, build 59, program at %p, heap %p..%p (%zu MiB)\n", static_cast<void*>(_start), static_cast<void*>(fake_heap_start), static_cast<void*>(fake_heap_end),
+    std::printf("[switch] started, " PRIME_TITLE " build " PRIME_BUILD ", " PRIME_PROGRAM ", program at %p, heap %p..%p (%zu MiB)\n", static_cast<void*>(_start), static_cast<void*>(fake_heap_start), static_cast<void*>(fake_heap_end),
                 static_cast<size_t>(fake_heap_end - fake_heap_start) >> 20);
     std::printf("[sd] %s\n", way.c_str());
     std::cout.clear();
@@ -337,6 +367,7 @@ int main(int, char**) {
     setenv("SDL_VIDEO_DRIVER", "dummy", 1); // SDL only uses these two when asked for by name
     setenv("SDL_AUDIO_DRIVER", "dummy", 1);
     setenv("MKW_PERF_STATS", "1", 1);
+    setenv("PRIME_PROGRAM", PRIME_PROGRAM, 1); // a list of drawing states for each program (pipeline_cache.cpp)
     prime_switch_heap_cache_start(kartpad_opt("heap_cache", 1));
     WriteMiis();
     GxWorker::g_overlapFrames = kartpad_opt("gx_overlap", 1) != 0; // the next frame may start while the last is drawn
@@ -344,8 +375,11 @@ int main(int, char**) {
         setenv("PRIME_AUTOPILOT", "0,-0.28;0.6,-0.28;-0.5,-0.28", 0);
         setenv("PRIME_AUTOPILOT_DELAY", "5", 0);
         setenv("PRIME_LOOK_TRACE", "1", 0);
-        setenv("PRIME_PAD_SCRIPT", "sdmc:/switch/prime3/pad_script.txt", 0);
+        setenv("PRIME_PAD_SCRIPT", "sdmc:/switch/" PRIME_FOLDER "/pad_script.txt", 0);
     }
+    if (kartpad_opt("test_input", 0) != 0) setenv("PRIME_INPUT_SCRIPT", "sdmc:/switch/" PRIME_FOLDER "/test_input.txt", 0); // test: a written-down controller
+    if (kartpad_opt("pad_live", 0) != 0) setenv("PRIME_PAD_LIVE", "sdmc:/switch/" PRIME_FOLDER "/pad_live.txt", 0); // test: the same for the buttons, changeable while it runs
+    if (kartpad_opt("disc_trace", 0) != 0) setenv("PRIME_DISC_TRACE", "1", 0); // test: every read of the disc in the log
     svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1u << 1);
     std::printf("[start] %s, processor %u, graphics %u, memory %u MHz\n",
                 appletGetOperationMode() == AppletOperationMode_Console ? "docked" : "handheld", CpuHz() / 1'000'000,
@@ -357,20 +391,37 @@ int main(int, char**) {
         std::printf("[switch] no thread: %s\n", e.what());
     }
     std::printf("[switch] status thread running, starting the game\n");
-    char name[] = "prime3";
+    char name[] = PRIME_PROGRAM;
     char* args[] = {name, nullptr};
     // Not on the main thread: its stack is only 1 MiB and the game's start-up overran it. New threads get 8 MiB.
-    int code = -1;
+    static std::atomic<int> code{-1};
+    static std::atomic<bool> ended{false};
     std::thread([&] {
         svcSetThreadPriority(CUR_THREAD_HANDLE, 0x2C);
         svcSetThreadCoreMask(CUR_THREAD_HANDLE, 1, 1u << 1);
         prime_switch_watch_me("game");
         PauseWatchStart();
         code = PrimeRuntimeMain(1, args);
-    }).join();
+        ended = true;
+    }).detach();
+    while (!ended && !HandoverSwitch::Requested()) svcSleepThread(20'000'000);
+    if (!ended) { // on to another of the four programs
+        g_gameEnded = true;
+        g_clock.End();
+        prime_switch_flush_shader_cache();
+        const bool ready = HandoverSwitch::Leave();
+        appletUnlockExit();
+        if (ready) HandoverSwitch::GiveHeapBack();
+        if (ready) LogStart("closing the services");
+        // The next program must start like the first one: libnx never sets this register, so ours would point into a program that is gone.
+        if (ready) __asm__ volatile("msr tpidr_el0, xzr");
+        if (ready) _exit(0); // to the loader, which starts the next one
+        HandoverSwitch::SayStartAgain();
+        return 0;
+    }
     g_gameEnded = true;
     g_clock.End();
-    std::printf("[switch] the game ended with code %d\n", code);
+    std::printf("[switch] the game ended with code %d\n", code.load());
     std::fflush(nullptr);
     LogFlush();
     appletUnlockExit();

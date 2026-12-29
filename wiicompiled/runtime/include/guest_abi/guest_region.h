@@ -12,6 +12,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#if defined(RECOMP_TRILOGY)
+#include <game_facts.inc>
+#endif
 
 namespace GuestRegion {
 
@@ -125,7 +128,11 @@ struct Prime3SdkEntry {
 };
 inline constexpr Prime3SdkEntry kPrime3SdkMap[] = {
 #define PRIME3_SDK(mkw, prime3, name) {mkw, prime3},
+#if defined(RECOMP_TRILOGY)
+#include <prime3_sdk_map.inc>  // projects/<game>/include
+#else
 #include "../../../projects/prime3/include/prime3_sdk_map.inc"
+#endif
 #undef PRIME3_SDK
 };
 inline constexpr uint32_t Prime3Address(uint32_t pal) noexcept {
@@ -199,7 +206,10 @@ inline constexpr Facts kFacts[kCount] = {
     {"RMCJ01", 'J', 0x524D434Au, 0u, 0x80398B00u, "JPN", "RVL-001(JPN)", "LJ", "NTSC", "JP"},
 };
 
-#if defined(RECOMP_GAME_PRIME3)
+#if defined(RECOMP_TRILOGY)
+inline constexpr Facts kGameFacts RECOMP_TRILOGY_FACTS;
+inline const Facts& CurrentFacts() noexcept { return kGameFacts; }
+#elif defined(RECOMP_GAME_PRIME3)
 // Metroid Prime 3: Corruption (USA). The build stays "PAL" so its addresses map to themselves.
 // mem1ArenaLo: the SDK's __ArenaLo (lis/addi at 0x804DE16C in OSInit), 8 KiB above the boot stack top
 // (r1 = 0x8069A3A8): the debugger stack sits between. OSInit takes the seeded MEM1 arena lo (0x8000310C) over

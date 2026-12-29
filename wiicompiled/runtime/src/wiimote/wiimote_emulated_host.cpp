@@ -43,8 +43,10 @@ extern "C" int kartpad_opt(const char* key, int fallback);
 #include <array>
 #include <chrono>
 #include <cmath>
+#include "memory.h"
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <utility>
 #include <vector>
 
@@ -90,6 +92,65 @@ bool Pressed(SDL_Gamepad* pad, SDL_GamepadButton button) {
     return pad != nullptr && SDL_GetGamepadButton(pad, button);
 }
 
+// Test aid: PRIME_INPUT_SCRIPT=file, one line per span: from to buttons(hex) c z pointerX pointerY stickX stickY.
+// Seconds count from the first call; between the spans nothing is pressed and the pointer rests in the middle.
+bool InputScript(Clock::time_point now, Controls& c) {
+    struct Span { double from, to; unsigned buttons; int c, z; float px, py, sx, sy; };
+    const auto load = [](const char* name) {
+        std::vector<Span> v;
+        if (FILE* f = name != nullptr ? std::fopen(name, "r") : nullptr) {
+            Span l{};
+            while (std::fscanf(f, "%lf %lf %x %d %d %f %f %f %f", &l.from, &l.to, &l.buttons, &l.c, &l.z, &l.px, &l.py, &l.sx, &l.sy) == 9) v.push_back(l);
+            std::fclose(f);
+        }
+        return v;
+    };
+    static std::vector<Span> spans = load(std::getenv("PRIME_INPUT_SCRIPT"));
+    static Clock::time_point start = now;
+    // PRIME_INPUT_LIVE=file: the same lines, read again whenever the file changes, seconds from then on; steers a running game.
+    static const char* live = std::getenv("PRIME_INPUT_LIVE");
+    if (live != nullptr) {
+        static Clock::time_point look{};
+        static std::filesystem::file_time_type seen{};
+        std::error_code error;
+        if (now - look > std::chrono::milliseconds(100)) {
+            look = now;
+            const auto changed = std::filesystem::last_write_time(live, error);
+            if (!error && changed != seen) { seen = changed; spans = load(live); start = now; }
+        }
+    } else if (spans.empty()) return false;
+    const double t = std::chrono::duration<double>(now - start).count();
+    static const Span* last = nullptr;
+    for (const Span& l : spans) {
+        if (t < l.from || t >= l.to) continue;
+        if (last != &l) {
+            last = &l;
+            std::printf("[input] %.3f span %.1f-%.1f starts\n", std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count(), l.from, l.to);
+            std::fflush(stdout);
+        }
+        // PRIME_INPUT_DUMP=folder: the game's memory one second into every span, as <from>.mem1 and <from>.mem2.
+        static const char* dumpTo = std::getenv("PRIME_INPUT_DUMP");
+        static const Span* dumped = nullptr;
+        if (dumpTo != nullptr && dumped != &l && t > l.from + 1.0) {
+            dumped = &l;
+            const struct { uint32_t base, size; const char* ext; } parts[] = {{0x80000000u, 0x01800000u, "mem1"}, {0x90000000u, 0x04000000u, "mem2"}};
+            for (const auto& part : parts) {
+                char name[260];
+                std::snprintf(name, sizeof name, "%s/%.0f.%s", dumpTo, l.from, part.ext);
+                try {
+                    const void* data = ::Memory::GetPointer(part.base, part.size);
+                    if (FILE* f = std::fopen(name, "wb")) { std::fwrite(data, 1, part.size, f); std::fclose(f); }
+                } catch (const ::Memory::AccessViolation&) { std::printf("[input] no dump of %08X\n", part.base); }
+            }
+        }
+        c.buttons = static_cast<uint16_t>(l.buttons);
+        c.c = l.c != 0; c.z = l.z != 0;
+        c.pointerX = l.px; c.pointerY = l.py; c.stickX = l.sx; c.stickY = l.sy;
+        break;
+    }
+    return true;
+}
+
 // Test aid: PRIME_AUTOPILOT="x,y;x,y;..." plays without a person. The pointer visits the positions in turn (two
 // seconds each) and presses A on each, which walks through the menus; the stick is held so that, once a level runs,
 // the same input walks, looks around and shoots. PRIME_AUTOPILOT_DELAY: seconds before the first press.
@@ -112,7 +173,11 @@ bool Autopilot(Clock::time_point now, Controls& c) {
     const double t = std::chrono::duration<double>(now - start).count() - delay;
     if (t < 0.0) return true;
     const double phase = std::fmod(t, 2.0);
-    const auto& spot = spots[static_cast<size_t>(t / 2.0) % spots.size()];
+    // A spot with x above 5 ends the presses: whatever is on the screen then stays there.
+    static const size_t end = static_cast<size_t>(std::find_if(spots.begin(), spots.end(), [](const auto& s) { return s.first > 5.0f; }) - spots.begin());
+    const size_t step = static_cast<size_t>(t / 2.0);
+    if (end < spots.size() && step >= end) return true;
+    const auto& spot = spots[step % spots.size()];
     c.pointerX = spot.first;
     c.pointerY = spot.second;
     if (phase > 1.0 && phase < 1.2) c.buttons |= Button::A;
@@ -170,6 +235,11 @@ void Motion(State& s, float dt, float target, float twist, Controls& c) {
 //   left stick pressed           Grapple Lasso: cast, again to pull (a shake of the Nunchuk)
 //   right stick held and moved   up / down push / pull, left / right twist the remote
 //   both sticks held             shake both, to get free
+// Prime 1 and 2 of the Trilogy (StickLook::g.classic), the player's own list, the same in handheld mode and docked:
+//   A, ZR  fire, OK (A)      ZL  lock on, scan (Z)       D-pad left (held)   visors (-)     L   1
+//   B      jump, back (B)    Y   Morph Ball (C)          D-pad right (held)  beams (+)      +   2
+//   R      missile, charge combo (D-pad down)            X   shake: ball jump               both sticks pressed  HOME
+// Separate Joy-Cons with motion: the right one points, ZR is B instead of A, X brings the pointer back to the middle.
 // with the sticks otherwise as above; while Samus has her hand on a lever the D-pad works it too. perf.cfg `buttons`: 1 this
 // layout everywhere, 2 the first one everywhere.
 enum PadBit : uint32_t {
@@ -193,8 +263,10 @@ struct PadSettings {
     int buttons = 0;      // 0 the layout follows handheld or docked, 1 the handheld one, 2 the docked one
 };
 
-Controls FromPad(const PadInput& raw, const PadSettings& settings, State& s, float dt) {
+Controls FromPad(const PadInput& raw, const PadSettings& given, State& s, float dt) {
     using StickLook::Mode;
+    PadSettings settings = given;
+    settings.upDown = PortMenu::Get().invert != 0 ? -1.0f : 1.0f; // chosen on the options screen
     PadInput in = raw;
     const bool handheldLayout = settings.buttons == 1 || (settings.buttons == 0 && in.handheld);
     // The options screen (- and + together) takes the controller while it is open.
@@ -218,7 +290,7 @@ Controls FromPad(const PadInput& raw, const PadSettings& settings, State& s, flo
     // Handheld layout: the right stick held in moves the remote and not the view, until it is back in the middle.
     float stickPush = 0.0f, stickTwist = 0.0f;
     static bool stickMoves = false;
-    const bool rightIn = handheldLayout && (in.down & kRightPress) != 0, bothIn = rightIn && (in.down & kLeftPress) != 0;
+    const bool rightIn = handheldLayout && !StickLook::g.classic && (in.down & kRightPress) != 0, bothIn = rightIn && (in.down & kLeftPress) != 0;
     stickMoves = rightIn || (stickMoves && std::hypot(in.rx, in.ry) > 0.2f);
     if (stickMoves) {
         if (rightIn && !bothIn) {
@@ -308,13 +380,52 @@ Controls FromPad(const PadInput& raw, const PadSettings& settings, State& s, flo
         s.cursorX = s.cursorY = 0.0f;
     }
 
-    const bool home = !handheldLayout && held(kLeftPress) && held(kRightPress);
+    const bool classic = StickLook::g.classic;
+    const bool home = (classic || !handheldLayout) && held(kLeftPress) && held(kRightPress);
     const bool ball = mode == Mode::Ball;
     uint16_t b = 0;
     uint32_t leverPad = 0; // D-pad directions that move a lever
     const auto set = [&b](bool on, uint16_t bit) {
         if (on) b |= bit;
     };
+    if (classic) {
+        set(held(joyLayout ? kA : kA | kZR), Button::A);
+        set(held(joyLayout ? kB | kZR : kB), Button::B);
+        set(held(kR | kDown), Button::Down);
+        set(held(kUp), Button::Up);
+        set(held(kLeft), Button::Minus);
+        set(held(kRight), Button::Plus);
+        set(held(kL), Button::One);
+        set(held(kPlus), Button::Two);
+        set(home, Button::Home);
+        c.buttons = b;
+        c.z = held(kZL);
+        c.c = held(kY);
+        c.shakeRemote = held(kX) && (ball || !pointing);
+        Motion(s, dt, 0.0f, 0.0f, c);
+        if (pointing && settings.motion > 0.0f) { // both move as the Wii's own, unchanged
+            static LeverMotion::Hand hands;
+            const LeverMotion::Hand::Output remote = hands.Update(in.motion, false, dt, settings.motion);
+            c.realAccel = true;
+            std::copy(std::begin(remote.accel), std::end(remote.accel), c.remoteAccel);
+            if (in.motion.nunchuk) {
+                c.nunchukAccel[0] = in.motion.nx;
+                c.nunchukAccel[1] = -in.motion.ny;
+                c.nunchukAccel[2] = -in.motion.nz;
+            }
+            if (c.shakeRemote) c.realAccel = false; // X shakes instead
+        }
+        if (settings.trace) {
+            static uint32_t lastPad = ~0u;
+            static Mode lastWas = Mode::Pointer;
+            if (in.down != lastPad || mode != lastWas)
+                std::printf("[pad] buttons %x mode %d sticks %.2f %.2f / %.2f %.2f pointer %.2f %.2f: wii %04x z %d c %d shake %d turn %+.2f\n", in.down,
+                            static_cast<int>(mode), in.lx, in.ly, raw.rx, raw.ry, c.pointerX, c.pointerY, c.buttons, c.z, c.c, c.shakeRemote, StickLook::g.turn.load());
+            lastPad = in.down;
+            lastWas = mode;
+        }
+        return c;
+    }
     set(held(joyLayout ? kA : kA | kZR), Button::A);
     // L: Grapple Lasso, throw and again to yank, while Samus walks or is locked on; else as B. What it means is settled
     // when it is pressed.
@@ -333,13 +444,13 @@ Controls FromPad(const PadInput& raw, const PadSettings& settings, State& s, flo
     set(held(kMinus), Button::One);
     set(held(kLeftPress) && !home && !handheldLayout, Button::Two);
     const bool atLever = mode != Mode::Falling && (StickLook::g.hand || StickLook::g.lever);
+    // A direction already held when the hand goes to or leaves a lever does not change its meaning.
+    static uint32_t leverKeys = 0, plainKeys = 0;
+    const uint32_t dpad = in.down & (kUp | kDown | kLeft | kRight);
+    leverKeys = (leverKeys & dpad) | (atLever ? dpad & ~plainKeys : 0);
+    plainKeys = dpad & ~leverKeys;
+    set((plainKeys & kUp) != 0, Button::One); // the map and missions, as the pictures on screen say; - does it too
     if (handheldLayout || joyLayout) {
-        // A direction already held when the hand goes to or leaves a lever does not change its meaning.
-        static uint32_t leverKeys = 0, plainKeys = 0;
-        const uint32_t dpad = in.down & (kUp | kDown | kLeft | kRight);
-        leverKeys = (leverKeys & dpad) | (atLever ? dpad & ~plainKeys : 0);
-        plainKeys = dpad & ~leverKeys;
-        set((plainKeys & kUp) != 0 && handheldLayout, Button::One);
         set((plainKeys & kDown) != 0, handheldLayout ? Button::Two : Button::Down);
         set((plainKeys & kLeft) != 0, Button::Minus);
         set((plainKeys & kRight) != 0, Button::Plus);
@@ -355,7 +466,7 @@ Controls FromPad(const PadInput& raw, const PadSettings& settings, State& s, flo
         set(held(kX) && !ball, Button::Minus);
         set(held(kPlus), Button::Plus);
         set(home, Button::Home);
-        leverPad = in.down;
+        leverPad = in.down & ~(plainKeys & kUp);
     }
     c.buttons = b;
     c.z = held(kZL);
@@ -440,9 +551,8 @@ Controls FromPad(const PadInput& raw, const PadSettings& settings, State& s, flo
 // seconds after the player first has control (the autopilot gets there); buttons are PadBit values in hex.
 bool PadScript(PadInput& in) {
     struct Line { double from, to; PadInput pad; };
-    static const std::vector<Line> lines = [] {
+    const auto load = [](const char* name) {
         std::vector<Line> v;
-        const char* name = std::getenv("PRIME_PAD_SCRIPT");
         if (FILE* f = name != nullptr ? std::fopen(name, "r") : nullptr) {
             Line l{};
             unsigned down = 0;
@@ -453,7 +563,27 @@ bool PadScript(PadInput& in) {
             std::fclose(f);
         }
         return v;
-    }();
+    };
+    // PRIME_PAD_LIVE=file: the same lines, read again whenever the file changes, seconds from then on; steers a running game.
+    static const char* live = std::getenv("PRIME_PAD_LIVE");
+    if (live != nullptr) {
+        static std::vector<Line> now;
+        static int64_t since = 0, look = 0;
+        static std::filesystem::file_time_type seen{};
+        const int64_t ms = StickLook::NowMs();
+        if (ms - look > 50) {
+            look = ms;
+            std::error_code error;
+            const auto changed = std::filesystem::last_write_time(live, error);
+            if (!error && changed != seen) { seen = changed; now = load(live); since = ms; }
+        }
+        if (now.empty()) return false;
+        for (const Line& l : now)
+            if ((ms - since) / 1000.0 >= l.from && (ms - since) / 1000.0 < l.to) in = l.pad;
+        in.handheld = true;
+        return true;
+    }
+    static const std::vector<Line> lines = load(std::getenv("PRIME_PAD_SCRIPT"));
     // PRIME_PAD_SCRIPT_HAND=1: the seconds count from Samus' first use of a panel, and the autopilot plays between the lines.
     static const bool fromHand = std::getenv("PRIME_PAD_SCRIPT_HAND") != nullptr;
     static int64_t start = 0;
@@ -630,7 +760,7 @@ LeverMotion::Reading ReadMotion(SwitchPad& p) {
 }
 
 Controls SampleSwitch(State& s, float dt) {
-    static const PadSettings settings{kartpad_opt("look_speed", 100) / 100.0f, kartpad_opt("look_invert", 0) != 0 ? -1.0f : 1.0f,
+    static const PadSettings settings{kartpad_opt("look_speed", 100) / 100.0f, 1.0f,
                                       kartpad_opt("motion", 100) / 100.0f, kartpad_opt("motion_flip", 0),
                                       kartpad_opt("pad_trace", 0) != 0, kartpad_opt("buttons", 0)};
     static constexpr std::pair<u64, uint32_t> kButtons[] = {
@@ -704,10 +834,9 @@ static Controls SampleSources() {
 
     Controls c;
     if (PadInput script; PadScript(script)) {
-        static const float upDown = std::getenv("PRIME_LOOK_INVERT") != nullptr ? -1.0f : 1.0f;
-        return FromPad(script, {.upDown = upDown, .trace = true}, s, dt);
+        return FromPad(script, {.trace = true}, s, dt);
     }
-    if (Autopilot(now, c)) return c;
+    if (InputScript(now, c) || Autopilot(now, c)) return c;
 #if defined(__SWITCH__)
     if (!InputBindings::InputBlocked()) return SampleSwitch(s, dt);
 #endif
@@ -782,13 +911,13 @@ static Controls SampleSources() {
     set(Pressed(pad, SDL_GAMEPAD_BUTTON_BACK) || key(SDL_SCANCODE_2), Button::Two);
     set(Pressed(pad, SDL_GAMEPAD_BUTTON_GUIDE) || key(SDL_SCANCODE_H), Button::Home);
     set(Pressed(pad, SDL_GAMEPAD_BUTTON_DPAD_UP) || key(SDL_SCANCODE_UP), Button::Up);
-    set(Pressed(pad, SDL_GAMEPAD_BUTTON_DPAD_DOWN) || key(SDL_SCANCODE_DOWN), Button::Down);
+    set(Pressed(pad, SDL_GAMEPAD_BUTTON_DPAD_DOWN) || key(SDL_SCANCODE_DOWN) || key(SDL_SCANCODE_R), Button::Down);
     set(Pressed(pad, SDL_GAMEPAD_BUTTON_DPAD_LEFT) || key(SDL_SCANCODE_LEFT), Button::Left);
     set(Pressed(pad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT) || key(SDL_SCANCODE_RIGHT), Button::Right);
     c.buttons = b;
     c.z = lt || (mouse & SDL_BUTTON_RMASK) != 0;
     c.c = Pressed(pad, SDL_GAMEPAD_BUTTON_EAST) || key(SDL_SCANCODE_LSHIFT);
-    c.shakeRemote = Pressed(pad, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) || key(SDL_SCANCODE_R);
+    c.shakeRemote = Pressed(pad, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER) || key(SDL_SCANCODE_G);
     c.shakeNunchuk = Pressed(pad, SDL_GAMEPAD_BUTTON_WEST) || key(SDL_SCANCODE_E);
 
     Motion(s, dt, key(SDL_SCANCODE_F) ? 1.0f : key(SDL_SCANCODE_V) ? -1.0f : 0.0f,
@@ -830,7 +959,13 @@ Controls SampleHost() {
     ThrowTest(c);
     // The game takes the Nunchuk stick's middle when the Nunchuk connects, so a stick held during the start would
     // leave Samus walking for the whole session. It is not needed before the player first has control.
+#if defined(RECOMP_TRILOGY)
+    // These programs do not report first control (Prime 3's natives do), so go by time: the Nunchuk connects in the first seconds.
+    static const Clock::time_point first = Clock::now();
+    if (Clock::now() - first < std::chrono::seconds(8)) c.stickX = c.stickY = 0.0f;
+#else
     if (StickLook::g.seen == 0) c.stickX = c.stickY = 0.0f;
+#endif
     return c;
 }
 

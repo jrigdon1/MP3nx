@@ -2,6 +2,9 @@
 
 #include "runtime_log.h"
 
+#include <climits>
+#include <chrono>
+#include <cstdio>
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
@@ -251,6 +254,32 @@ void AudioBackend::SetSilenced(bool silenced) {
     ApplyGainLocked();
 }
 
+#if !defined(__SWITCH__)
+// The PC's output: how often the sound card asked for more than was queued (each one is an audible gap), and how little was queued at the least.
+static std::atomic<uint32_t> s_gaps{0}, s_asked{0};
+static std::atomic<int> s_least{INT32_MAX};
+static void SDLCALL CountGaps(void*, SDL_AudioStream* stream, int additional, int total) {
+    (void)total;
+    s_asked.fetch_add(1, std::memory_order_relaxed);
+    if (additional > 0) s_gaps.fetch_add(1, std::memory_order_relaxed);
+    const int queued = SDL_GetAudioStreamQueued(stream);
+    if (queued < s_least.load(std::memory_order_relaxed)) s_least.store(queued, std::memory_order_relaxed);
+}
+static void ReportGaps(int bytes, int queued) {
+    using Clock = std::chrono::steady_clock;
+    static Clock::time_point last = Clock::now();
+    static uint64_t made = 0;
+    static uint32_t blocks = 0;
+    made += static_cast<uint64_t>(bytes); ++blocks;
+    const double t = std::chrono::duration<double>(Clock::now() - last).count();
+    if (t < 5.0) return;
+    std::printf("[sound] %.1f s: made %.1f samples/s in %u blocks of %d, %u gaps in %u requests, least queued %.1f ms, now %.1f ms\n", t, double(made) / 4 / t, blocks,
+                bytes / 4, s_gaps.exchange(0), s_asked.exchange(0), s_least.exchange(INT32_MAX) / 128.0, queued / 128.0);
+    std::fflush(stdout);
+    last = Clock::now(); made = 0; blocks = 0;
+}
+#endif
+
 bool AudioBackend::EnsureInitializedLocked(uint32_t sampleRate, uint32_t channels) {
     if (m_stream && m_initialized && m_sampleRate == sampleRate && m_channels == channels) {
         return true;
@@ -285,6 +314,9 @@ bool AudioBackend::EnsureInitializedLocked(uint32_t sampleRate, uint32_t channel
         return false;
     }
 
+#if !defined(__SWITCH__)
+    SDL_SetAudioStreamGetCallback(stream, CountGaps, nullptr);
+#endif
     if (!RECOMP_RESUME_PLAYBACK(stream)) {
         RT_LOG(RT_TAG_AUDIO) << "SDL_ResumeAudioStreamDevice failed: " << SDL_GetError() << std::endl;
         RECOMP_CLOSE_PLAYBACK(stream);
@@ -406,6 +438,18 @@ bool AudioBackend::PushWiiAiSamplesBE16(const uint8_t* data, size_t bytes) {
     }
 
     const int lenBytes = static_cast<int>(frameCount * 2 * sizeof(int16_t));
+#if !defined(__SWITCH__)
+    // Test aid: PRIME_SOUND_DUMP=file gets everything the game plays (raw 16-bit stereo, 32 kHz).
+    static std::FILE* const dump = [] { const char* f = std::getenv("PRIME_SOUND_DUMP"); return f ? std::fopen(f, "wb") : nullptr; }();
+    if (dump) {
+        std::fwrite(m_convertBuffer.data(), 1, static_cast<size_t>(lenBytes), dump);
+        std::fflush(dump);
+    }
+#endif
+#if !defined(__SWITCH__)
+    static const bool report = std::getenv("PRIME_SOUND_GAPS") != nullptr; // test aid: "[sound]" lines every 5 s
+    if (report) ReportGaps(lenBytes, SDL_GetAudioStreamQueued(m_stream));
+#endif
     if (!QueueHasCapacityLocked(lenBytes)) {
         return true;
     }

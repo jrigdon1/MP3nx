@@ -482,9 +482,18 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info, const MatrixUs
   if (info.lightingEnabled) {
     // Lights
     static_assert(sizeof(g_gxState.lights) == 80 * GX::MaxLights);
-    for (const auto& light : g_gxState.lights) {
-      buf.append(prepare_shader_light(light));
+    // The lights stay the same for many draws in a row (FIFO thread only).
+    static std::array<Light, GX::MaxLights> seen{}, prepared{};
+    static bool started = false;
+    for (size_t i = 0; i < g_gxState.lights.size(); ++i) {
+      const auto& light = g_gxState.lights[i];
+      if (!started || std::memcmp(&seen[i], &light, sizeof(Light)) != 0) {
+        std::memcpy(&seen[i], &light, sizeof(Light));
+        prepared[i] = prepare_shader_light(light);
+      }
     }
+    started = true;
+    buf.append(prepared);
     // Light state for all channels
     for (int i = 0; i < 4; ++i) {
       buf.append<u32>(g_gxState.colorChannelState[i].lightMask.to_ulong());

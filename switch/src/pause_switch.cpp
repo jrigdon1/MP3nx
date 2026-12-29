@@ -16,7 +16,15 @@ extern "C" int g_gxFrameCount;
 extern "C" int kartpad_opt(const char* key, int fallback);
 
 namespace {
-constexpr u32 kTextEnd = 0x4800000;
+// How long this program's code is: the four programs differ, and reading behind the end is a crash.
+u32 TextEnd() {
+    static const u32 end = [] {
+        MemoryInfo info{};
+        u32 page = 0;
+        return R_SUCCEEDED(svcQueryMemory(&info, &page, reinterpret_cast<u64>(_start))) ? static_cast<u32>(info.addr + info.size - reinterpret_cast<u64>(_start)) : 0u;
+    }();
+    return end;
+}
 struct Watched { const char* name; Handle handle; u64 top; };
 std::array<Watched, 8> g_threads{};
 std::atomic<u32> g_used{0}, g_ready{0};
@@ -28,7 +36,7 @@ int g_count[8];
 
 bool IsReturnAddress(u64 value, u32* out) {
     const u64 off = value - reinterpret_cast<u64>(_start);
-    if (off < 4 || off >= kTextEnd || (off & 3)) return false;
+    if (off < 4 || off >= TextEnd() || (off & 3)) return false;
     u32 insn;
     std::memcpy(&insn, _start + off - 4, 4);
     if ((insn & 0xFC000000) != 0x94000000 && (insn & 0xFFFFFC1F) != 0xD63F0000) return false;
@@ -51,7 +59,7 @@ void Look(u32 i) {
     if (R_FAILED(rc)) return;
     Sample s{};
     const u64 pc = ctx.pc.x - reinterpret_cast<u64>(_start);
-    s.at[0] = pc < kTextEnd ? static_cast<u32>(pc) : 0;
+    s.at[0] = pc < TextEnd() ? static_cast<u32>(pc) : 0;
     int n = 1;
     u32 at;
     if (IsReturnAddress(ctx.lr, &at)) s.at[n++] = at;
@@ -109,7 +117,8 @@ struct DrawSlot { u32 pc, lr, n; };
 DrawSlot g_drawSlots[4][kDrawSlots];
 
 // The game thread's call chains: its own time is spread over thousands of functions, so who called them matters.
-constexpr u32 kChainDepth = 24, kChainMost = 1500;
+// One look in five, room for a whole minute (until 2026-12-28 one in four and 1500: only the first 20 s of a report).
+constexpr u32 kChainDepth = 24, kChainMost = 3800;
 u32 g_chains[kChainMost][kChainDepth];
 std::atomic<bool> g_drawProfEnd{false}, g_drawProfRuns{false};
 
@@ -123,6 +132,7 @@ void DrawProfile(int seconds) {
     u32 looks = 0, tick = 0, chains = 0, pictures = 0, slow = 0;
     int reports = 0, last = *frames;
     u64 since = armGetSystemTick(), frameAt = since;
+    int first = last;
     for (;;) {
         svcSleepThread(3'100'000 + (++tick * 7919 % 97) * 4000); // uneven, so it cannot beat with the frame rate
         ++looks;
@@ -141,14 +151,14 @@ void DrawProfile(int seconds) {
             ThreadContext ctx;
             const Result rc = svcGetThreadContext3(&ctx, g_threads[i].handle);
             size_t words = 0;
-            if (R_SUCCEEDED(rc) && which == 3 && (tick & 3) == 0 && chains < kChainMost && ctx.sp < g_threads[i].top) {
+            if (R_SUCCEEDED(rc) && which == 3 && tick * 7 % 31 < 6 && chains < kChainMost && ctx.sp < g_threads[i].top) {
                 words = std::min<size_t>((g_threads[i].top - ctx.sp) / 8, 512);
                 std::memcpy(stack, reinterpret_cast<const void*>(ctx.sp), words * 8);
             }
             svcSetThreadActivity(g_threads[i].handle, ThreadActivity_Runnable);
             if (R_FAILED(rc)) continue;
             const u64 at = ctx.pc.x - reinterpret_cast<u64>(_start), from = ctx.lr - reinterpret_cast<u64>(_start);
-            const u32 pc = at < kTextEnd ? static_cast<u32>(at) : 0, lr = from < kTextEnd ? static_cast<u32>(from) : 0;
+            const u32 pc = at < TextEnd() ? static_cast<u32>(at) : 0, lr = from < TextEnd() ? static_cast<u32>(from) : 0;
             u32 slot = (pc * 2654435761u ^ lr * 40503u) >> 17;
             for (int tries = 0; tries < 64; ++tries, slot = (slot + 1) & (kDrawSlots - 1)) {
                 DrawSlot& d = g_drawSlots[which][slot];
@@ -169,7 +179,7 @@ void DrawProfile(int seconds) {
         if (!end && ns < static_cast<u64>(seconds) * 1'000'000'000ull) continue;
         // Only stretches where one picture in ten or more came late are written out (all of them with `draw_prof N`).
         const bool write = seconds != 20 || (slow * 10 >= pictures && pictures > 60);
-        std::printf("[dp] %s, %u looks, %u of %u pictures late, %.0f s\n", write ? "begin" : "skipped", looks, slow, pictures, ns / 1e9);
+        std::printf("[dp] %s, %u looks, %u of %u pictures late, %.0f s, pictures %d-%d, %u chains\n", write ? "begin" : "skipped", looks, slow, pictures, ns / 1e9, first, last, chains);
         for (int k = 0; k < 4; ++k) {
             int n = 0;
             for (DrawSlot& d : g_drawSlots[k]) {
@@ -189,7 +199,7 @@ void DrawProfile(int seconds) {
         if (write) ++reports;
         if (end || reports == 8) { g_drawProfRuns = false; return; }
         since = frameAt = armGetSystemTick();
-        last = *frames;
+        first = last = *frames;
     }
 }
 }

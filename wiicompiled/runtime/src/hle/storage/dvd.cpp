@@ -3,7 +3,11 @@
 #include "isa/big_endian.h"
 #include "hle/dvd_contract.h"
 #include "hle/runtime_parse_helpers.h"
+#include "guest_interrupt_context.h"
 #include "memory.h"
+#if defined(RECOMP_GAME_PRIME3)
+#include "port_menu.h"
+#endif
 
 // Defined in hle/gx/gx_objects.cpp. DVD reads are DMA-class writes to guest
 // RAM: the game brackets them with DCInvalidateRange (not a flush), so the GX
@@ -30,6 +34,10 @@ extern "C" void GxNotifyGuestRamDmaWrite(uint32_t addr, uint32_t size);
 #include <iostream>
 #include <fstream>
 #include <mutex>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <thread>
 #include <sstream>
 #include <utility>
 
@@ -245,6 +253,60 @@ static void InvokeDvdCallback(uint32_t callbackPtr, int32_t result, uint32_t fil
     InvokeIndirectCpu(callbackPtr, &cpu);
 }
 
+// A read's completion is an interrupt: started with interrupts off, its callback must not run before they are back on.
+// Metroid Prime 1's music streamer (0x8035CDAC) marks its slot "reading" after the read call and before restoring
+// interrupts; called back inside the read, the "done" mark was overwritten and the music never started.
+struct DeferredDvdCallback {
+    uint32_t callback;
+    int32_t result;
+    uint32_t fileInfo;
+};
+static std::vector<DeferredDvdCallback> g_deferredDvdCallbacks; // game thread only
+bool g_dvdCallbacksDeferred = false;
+
+extern "C" void OS_HLE_BeginDeferredGuestCallbacks();
+extern "C" void OS_HLE_EndDeferredGuestCallbacks();
+
+// Called when interrupts are switched back on, and from the audio poll for a thread that went to sleep with them off.
+void DVD_HLE_DeliverDeferredCallbacks() {
+    static bool active = false;
+    if (active || g_deferredDvdCallbacks.empty() || !OS_HLE_InterruptsEnabled()) {
+        return;
+    }
+    active = true;
+    {
+        GuestInterruptCallbackContext interrupt;
+        OS_HLE_BeginDeferredGuestCallbacks();
+        try {
+            while (!g_deferredDvdCallbacks.empty()) {
+                const DeferredDvdCallback next = g_deferredDvdCallbacks.front();
+                g_deferredDvdCallbacks.erase(g_deferredDvdCallbacks.begin());
+                OS__RestoreInterrupts_801a65d4(0);
+                interrupt.get()->gpr[3] = static_cast<uint32_t>(next.result);
+                interrupt.get()->gpr[4] = next.fileInfo;
+                InvokeIndirectCpu(next.callback, interrupt.get());
+            }
+        } catch (...) {
+            OS_HLE_EndDeferredGuestCallbacks();
+            active = false;
+            throw;
+        }
+        OS_HLE_EndDeferredGuestCallbacks();
+        g_dvdCallbacksDeferred = false;
+    }
+    active = false;
+}
+
+static void CompleteDvdRead(uint32_t callbackPtr, int32_t result, uint32_t fileInfoPtr) {
+    if (callbackPtr != 0 && !OS_HLE_InterruptsEnabled() &&
+        TranslatedFunctionRegistry::FindByAddressPtr(callbackPtr)) {
+        g_deferredDvdCallbacks.push_back({callbackPtr, result, fileInfoPtr});
+        g_dvdCallbacksDeferred = true;
+        return;
+    }
+    InvokeDvdCallback(callbackPtr, result, fileInfoPtr);
+}
+
 // Same shape as InvokeDvdCallback minus the command block: the DVDLow callbacks
 // take only a result, so r4 is deliberately left untouched here.
 static void InvokeDvdLowCallback(uint32_t callbackPtr, int32_t result) {
@@ -285,12 +347,46 @@ static int32_t DvdReadFatal(uint32_t fileInfoPtr,
                             const char* reason) {
     ReportDvdReadError(hostPath, offset, length, reason);
     try {
+        // Who asked: the file info's words and the guest's return addresses.
+        std::ostringstream who;
+        who << std::hex << "[dvd] file info " << fileInfoPtr << ":";
+        for (uint32_t i = 0; i < 0x40; i += 4) who << ' ' << Memory::Read32(fileInfoPtr + i);
+        who << "\n[dvd] called from:";
+        uint32_t sp = GetPersistentCpuContext().gpr[1];
+        for (int i = 0; i < 12 && Memory::Contains(sp, 8); ++i) { who << ' ' << Memory::Read32(sp + 4); sp = Memory::Read32(sp); }
+        const uint32_t object = GetPersistentCpuContext().gpr[31]; // Prime 2: the game's CDvdFile
+        who << "\n[dvd] r31 " << object << ":";
+        for (uint32_t i = 0; i < 0x28 && Memory::Contains(object, 0x28); i += 4) {
+            const uint32_t v = Memory::Read32(object + i);
+            who << ' ' << v;
+            if (v >= 0x80000000u && Memory::Contains(v, 48)) {
+                who << "=\"";
+                for (uint32_t k = 0; k < 47; ++k) { const char c = static_cast<char>(Memory::Read8(v + k)); if (c < 32 || c > 126) break; who << c; }
+                who << '"';
+            }
+        }
+        std::cerr << who.str() << std::endl;
         Memory::Write32(fileInfoPtr + DVD_CB_OFFSET_STATE,
                         static_cast<uint32_t>(DVD_STATE_FATAL_ERROR));
         Memory::Write32(fileInfoPtr + DVD_CB_OFFSET_TRANSFERRED, 0);
     } catch (const Memory::AccessViolation&) {
     }
     return kDvdFatalError;
+}
+
+#if defined(__SWITCH__)
+// runtime/src/switch/disc_read_switch.cpp: says on the screen that files on the card are not whole
+void prime_switch_short_files(const std::vector<std::string>& lines);
+#endif
+
+// A file that was not copied whole ends in a level that never loads (2026-12-26: MP3/Metroid1.pak, 1 MB of 744).
+static void CheckDiscFile(const std::string& dvdPath, uint32_t fileSize, std::vector<std::string>& shortFiles) {
+    const auto it = g_pathToEntry.find(NormalizePath(dvdPath));
+    const bool found = it != g_pathToEntry.end() && it->second >= 0 && it->second < static_cast<int32_t>(g_fileEntries.size());
+    const uint32_t have = found ? g_fileEntries[it->second].size : 0;
+    if (found && have >= fileSize) return;
+    shortFiles.push_back(dvdPath.substr(1) + ": " + (found ? std::to_string(have) : std::string("missing")) + " / " +
+                         std::to_string(fileSize) + " bytes");
 }
 
 static void LoadFstIndex() {
@@ -340,6 +436,7 @@ static void LoadFstIndex() {
 
     g_fstFiles.clear();
     g_fstFiles.reserve(entryCount / 2);
+    std::vector<std::string> shortFiles;
 
     for (uint32_t i = 1; i < entryCount; ++i) {
         while (!stack.empty() && i >= stack.back().endIndex) {
@@ -379,6 +476,7 @@ static void LoadFstIndex() {
             relPath += "/";
         }
         relPath += name;
+        CheckDiscFile("/" + relPath, fileSize, shortFiles);
 
         const uint64_t startBytes64 = static_cast<uint64_t>(fileOffset) * 4ull;
         if (startBytes64 > 0xFFFFFFFFu) {
@@ -400,6 +498,11 @@ static void LoadFstIndex() {
     std::sort(g_fstFiles.begin(), g_fstFiles.end(),
               [](const FstFileEntry& a, const FstFileEntry& b) { return a.start < b.start; });
 
+    for (const std::string& line : shortFiles) RT_LOG(RT_TAG_DVD) << "NOT WHOLE: " << line << std::endl;
+    if (shortFiles.empty()) RT_LOG(RT_TAG_DVD) << "every file has its full size" << std::endl;
+#if defined(__SWITCH__)
+    else prime_switch_short_files(shortFiles);
+#endif
 }
 
 static const PublishedExtent* FindPublishedExtentForByteOffset(uint64_t offset) {
@@ -700,6 +803,7 @@ static void BuildAndPublishRuntimeFst() {
             mapped->second >= static_cast<int32_t>(g_fileEntries.size())) {
             continue;
         }
+        if (g_fileEntries[mapped->second].size > fstFile.end - fstFile.start) continue; // a longer replacement gets a place of its own
         g_fileEntries[mapped->second].discOffsetWords = fstFile.start / 4u;
     }
 
@@ -902,6 +1006,22 @@ extern "C" void DVDInit_8015EA1C()
     ScanDirectory(rootPath / "files", "/");
     RT_LOG(RT_TAG_DVD) << "files listed" << std::endl;
 
+#if defined(RECOMP_GAME_PRIME3)
+    // The Trilogy's menu in another language: its files with the European disc's texts, if the player made them (scripts/langpack.py).
+    // The last registration of a name counts.
+    if (PortMenu::languageRow && PortMenu::Get().language != 0) {
+#if defined(__SWITCH__)
+        const fs::path pack = "sdmc:/switch/primetrilogy/languages/fe";
+#else
+        const fs::path pack = "UserData/languages/fe";
+#endif
+        std::error_code packError;
+        const bool there = fs::exists(pack, packError);
+        if (there) ScanDirectory(pack, "/fe");
+        std::printf("[language] the menu's language pack: %s\n", there ? "used" : "none");
+    }
+#endif
+
     // Map "<dvd_root>/sys" -> "/sys/" (e.g. main.dol, bi2.bin)
     ScanDirectory(rootPath / "sys", "/sys/");
 
@@ -941,6 +1061,127 @@ extern "C" void DVDInit_8015EA1C()
 PPC_NATIVE_OVERRIDE_VOID(8015EA1C, DVDInit_8015EA1C, (), ());
 
 // FST-only DVD functions run translated so mods can override them safely.
+
+// ---- Reads the game does not wait for (Prime 3) ----
+// The game starts its loads with CDvdFile::AsyncSeekRead (803E651C) and asks later whether they are done
+// (CDvdRequest::IsComplete -> DVDGetCommandBlockStatus 804C9278). They were read inside the call, on the game's thread.
+// Now a read that is not lying ready goes to a helper thread once the picture has waited `read_wait` ms for the card, and is handed
+// over when the game asks. The game sees its memory change only inside its own question, never in between. Hooks: scripts/patch_shards.py.
+// perf.cfg `read_later` 1 on (default), 0 off; `read_wait` 0 (ms a picture may wait first; 0 loads fastest, since the game then joins neighbouring reads). PC: PRIME_READ_LATER, PRIME_READ_WAIT, PRIME_DISC_DELAY (test: ms a read takes).
+struct LaterRead {
+    uint32_t block = 0, buffer = 0, length = 0, callback = 0;
+    uint64_t offset = 0;
+    fs::path path;
+    std::vector<uint8_t> data;
+    DvdReadContract::HostReadFailure failure = DvdReadContract::HostReadFailure::None;
+    bool ok = false;
+    bool done = false; // under g_laterMutex
+};
+static std::vector<std::shared_ptr<LaterRead>> g_later; // the game's thread only
+static std::mutex g_laterMutex;
+static std::condition_variable g_laterWork, g_laterDone;
+static std::deque<std::shared_ptr<LaterRead>> g_laterQueue;
+static bool g_laterWanted = false; // the next DVDReadAsyncPrio is AsyncSeekRead's
+static double g_waitedMs = 0;      // for the card, in this picture
+
+#if defined(__SWITCH__)
+extern "C" int kartpad_opt(const char* key, int fallback);
+#endif
+static int LaterOption([[maybe_unused]] const char* key, [[maybe_unused]] const char* name, int fallback) {
+#if defined(__SWITCH__)
+    return kartpad_opt(key, fallback);
+#else
+    const char* v = std::getenv(name);
+    return v ? std::atoi(v) : fallback;
+#endif
+}
+static void DiscDelay() {
+#if !defined(__SWITCH__)
+    static const int ms = LaterOption("", "PRIME_DISC_DELAY", 0);
+    if (ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+#endif
+}
+static void LaterThread() {
+#if defined(__SWITCH__)
+    t_discHelper = true;
+#endif
+    std::unique_lock lock(g_laterMutex);
+    for (;;) {
+        while (g_laterQueue.empty()) g_laterWork.wait(lock);
+        const std::shared_ptr<LaterRead> job = g_laterQueue.front();
+        g_laterQueue.pop_front();
+        lock.unlock();
+        DiscDelay();
+        const bool ok = DvdReadContract::ReadExact(job->path, job->offset, job->length, job->data, job->failure);
+        lock.lock();
+        job->ok = ok;
+        job->done = true;
+        g_laterDone.notify_all();
+    }
+}
+// The game asks about a block, or needs it now.
+static void LaterCollect(uint32_t block, bool wait) {
+    for (size_t i = 0; i < g_later.size(); ++i) {
+        if (g_later[i]->block != block) continue;
+        const std::shared_ptr<LaterRead> job = g_later[i];
+        {
+            std::unique_lock lock(g_laterMutex);
+            if (!job->done && !wait) return;
+            while (!job->done) g_laterDone.wait(lock);
+        }
+        g_later.erase(g_later.begin() + static_cast<std::ptrdiff_t>(i));
+        int32_t result = static_cast<int32_t>(job->length);
+        if (job->ok) {
+            CopyToGuestAsDma(job->buffer, job->data.data(), job->length);
+            Memory::Write32(block + DVD_CB_OFFSET_TRANSFERRED, job->length);
+            Memory::Write32(block + DVD_CB_OFFSET_STATE, DVD_STATE_END);
+        } else {
+            result = DvdReadFatal(block, HostPathText(job->path), static_cast<int64_t>(job->offset), job->length, DvdReadContract::Describe(job->failure));
+        }
+        if (job->callback != 0 && TranslatedFunctionRegistry::FindByAddressPtr(job->callback)) {
+            g_deferredDvdCallbacks.push_back({job->callback, result, block});
+            g_dvdCallbacksDeferred = true;
+            DVD_HLE_DeliverDeferredCallbacks();
+        }
+        return;
+    }
+}
+extern "C" void Prime3_ReadLater() { g_laterWanted = true; }
+extern "C" void Prime3_ReadAsked(uint32_t block) { if (!g_later.empty()) LaterCollect(block, false); }
+extern "C" void Prime3_ReadNeeded(uint32_t block) { if (!g_later.empty()) LaterCollect(block, true); }
+void DVD_HLE_Picture() { g_waitedMs = 0; }
+
+static bool StartLater(uint32_t block, uint32_t buffer, uint32_t length, uint32_t callback, uint32_t startWords, uint32_t blockOffset, const fs::path& path, uint64_t offset) {
+    static const int on = LaterOption("read_later", "PRIME_READ_LATER", 1);
+    static const int budget = LaterOption("read_wait", "PRIME_READ_WAIT", 0);
+    if (on == 0 || length == 0 || g_waitedMs < budget) return false;
+    std::string kind = path.extension().string();
+    for (char& c : kind) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (kind != ".pak" && kind != ".rso") return false;
+#if defined(__SWITCH__)
+    if (prime_switch_disc_ready(path.string(), offset, length)) return false;
+#endif
+    static const bool started = [] { std::thread(LaterThread).detach(); return true; }();
+    (void)started;
+    FillDvdReadCommandBlock(block, buffer, length, startWords + (blockOffset >> 2));
+    Memory::Write32(block + DVD_CB_OFFSET_STATE, 1); // busy
+    auto job = std::make_shared<LaterRead>();
+    job->block = block; job->buffer = buffer; job->length = length; job->callback = callback; job->offset = offset; job->path = path;
+    g_later.push_back(job);
+    {
+        std::lock_guard lock(g_laterMutex);
+        g_laterQueue.push_back(std::move(job));
+    }
+    g_laterWork.notify_one();
+#if !defined(__SWITCH__)
+    static uint32_t count = 0;
+    if (kind == ".rso") std::printf("[disc] module %s, %u bytes, for the helper thread\n", path.filename().string().c_str(), length);
+    if (++count % 100 == 1) std::printf("[disc] %u reads for the helper thread, %zu under way\n", count, g_later.size());
+#endif
+    return true;
+}
+static uint32_t g_laterCallback = 0; // of the call being served
+static bool g_laterStarted = false;
 
 // 0x8015E834 -> DVDReadPrio
 extern "C" int32_t DVDReadPrio_8015E834(uint32_t fileInfoPtr, uint32_t bufferPtr, int32_t length, int32_t offset, int32_t prio)
@@ -1000,6 +1241,16 @@ extern "C" int32_t DVDReadPrio_8015E834(uint32_t fileInfoPtr, uint32_t bufferPtr
         std::printf("[dr] %lld %s %u %u\n", static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count()), entry.hostPath.filename().string().c_str(), uOffset, uLength);
     }
+    if (g_laterWanted) {
+        g_laterWanted = false;
+        if (StartLater(fileInfoPtr, bufferPtr, uLength, g_laterCallback, startWords, static_cast<uint32_t>(offset), entry.hostPath, uOffset)) {
+            g_laterStarted = true;
+            return static_cast<int32_t>(uLength);
+        }
+    }
+    const auto waitFrom = std::chrono::steady_clock::now();
+    struct Waited { std::chrono::steady_clock::time_point from; ~Waited() { g_waitedMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count(); } } waited{waitFrom};
+    DiscDelay();
     std::vector<uint8_t> tempBuf;
     DvdReadContract::HostReadFailure failure;
     if (!DvdReadContract::ReadExact(entry.hostPath, uOffset, uLength, tempBuf, failure)) {
@@ -1026,9 +1277,13 @@ extern "C" int32_t DVD__ReadAsyncPrio_HLE_8015e74c(uint32_t fileInfoPtr,
                                                    uint32_t callbackPtr,
                                                    int32_t prio)
 {
+    g_laterCallback = callbackPtr;
+    g_laterStarted = false;
     const int32_t bytesRead = DVDReadPrio_8015E834(fileInfoPtr, bufferPtr, length, offset, prio);
+    g_laterWanted = false;
+    if (g_laterStarted) return 1;
 
-    InvokeDvdCallback(callbackPtr, bytesRead, fileInfoPtr);
+    CompleteDvdRead(callbackPtr, bytesRead, fileInfoPtr);
     CompleteDvdCancelState();
     return bytesRead >= 0 ? 1 : 0;
 }
@@ -1094,7 +1349,7 @@ extern "C" int32_t DVD__ReadAbsAsyncPrio_HLE_801628cc(uint32_t cmdBlockPtr,
         }
     }
 
-    InvokeDvdCallback(callbackPtr, bytesRead, cmdBlockPtr);
+    CompleteDvdRead(callbackPtr, bytesRead, cmdBlockPtr);
     CompleteDvdCancelState();
     return bytesRead >= 0 ? 1 : 0;
 }

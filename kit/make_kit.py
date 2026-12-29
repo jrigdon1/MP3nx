@@ -1,147 +1,108 @@
-# Assembles the Prime 3 Switch builder kit in D:/mp3recomp/kit/Prime3NX from this machine's build (build 59).
-# The kit holds no game code or data: the translated program, the game's data sections and anything else made from
-# the disc are produced on the user's PC from their own ISO by kit/build.py. Run: python kit/make_kit.py
-import glob, os, re, shutil, subprocess, sys
+# Assembles the Prime 3 Switch builder kit in D:/mp3recomp/kit/Prime3NX (since build 60 from D:/mptrilogy: the standalone Prime 3 is
+# the program "prime3" there and shares its code with the Trilogy's). The kit holds no game code or data: the game is translated on
+# the user's PC from their own disc by kit/files/build.py. Run: python kit/make_kit.py
+import glob, hashlib, json, os, re, shutil, subprocess, sys, difflib
 
-R = 'D:/mp3recomp'; DKP = 'C:/devkitPro'; LLVM = R + '/tools/llvm-mingw'
-OUT = R + '/kit/Prime3NX'; K = OUT + '/kit'
-NINJA = R + '/tools/ninja/ninja.exe'
+T = 'D:/mptrilogy'; R = 'D:/mp3recomp'; DKP = 'C:/devkitPro'; LLVM = R + '/tools/llvm-mingw'
+KIT = R + '/kit'; OUT = KIT + '/Prime3NX'; OLD = KIT + '/Prime3NX-old59'; K = OUT + '/kit'; NINJA = R + '/tools/ninja/ninja.exe'
+GIT = 'C:/Program Files/Git/cmd/git.exe'
+GAME_OBJS = ('data_sections_init.cpp.o', 'guest_symbol_table.cpp.o', 'game/runtime_config_values.cpp.o', 'o/generated_blobs.o')
 
-def cp(src, dst):
-    os.makedirs(os.path.dirname(dst), exist_ok=True); shutil.copy2(src, dst)
+def cp(a, b): os.makedirs(os.path.dirname(b), exist_ok=True); shutil.copy2(a, b)
+def cptree(a, b, ignore=None): shutil.copytree(a, b, dirs_exist_ok=True, ignore=ignore)
+def put(p, t): os.makedirs(os.path.dirname(p), exist_ok=True); open(p, 'w', encoding='utf-8', newline='\n').write(t)
+def deps(d):
+    D = {}; cur = None
+    for l in subprocess.run([NINJA, '-C', d, '-t', 'deps'], capture_output=True, text=True, errors='replace').stdout.splitlines():
+        if l[:1] not in (' ', ''): cur = l.split(':')[0]; D[cur] = []
+        elif l.strip(): D[cur].append(l.strip().replace('\\', '/'))
+    return D
+def ar(lib, files):
+    os.makedirs(os.path.dirname(lib), exist_ok=True); put(T + '/tmp/kit_ar.rsp', '\n'.join(files))
+    subprocess.run([LLVM + '/bin/llvm-ar.exe', 'rcs', lib, '@' + T + '/tmp/kit_ar.rsp'], check=True)
 
-def cptree(src, dst, ignore=None):
-    shutil.copytree(src, dst, dirs_exist_ok=True, ignore=ignore)
+# Paths of this machine -> places on the user's. {X} = path, {X$} = path written for ninja (C$:/...)
+CXXV = os.path.basename(glob.glob(DKP + '/devkitA64/aarch64-none-elf/include/c++/*')[0])
+def places(t):
+    for a, b in ((DKP + '/devkitA64/aarch64-none-elf/include/c++/' + CXXV, 'CXXINC'), (DKP, 'DKP'), (LLVM + '/bin', 'LLVM'),
+                 (T + '/tmp/gen_', 'GEN_'), (T + '/tmp/shards_', 'SHARDS_'),
+                 (T + '/wiicompiled/runtime/../../tmp/inc_', 'INC_'), (T + '/tmp/inc_', 'INC_'), ('D:/', 'EXT')):
+        z = b == 'EXT'
+        t = t.replace(a.replace(':', '$:'), '{' + b + '$}' + ('/' if z else '')).replace(a, '{' + b + '}' + ('/' if z else ''))
+    return t
+HDR = set()
+def header(h):
+    if re.match(r'(?i)c:/devkitpro|D:/mp[12]native/src/|D:/mp3recomp/tools/|D:/mptrilogy/tmp/', h) or not re.match('[A-Z]:/', h): return
+    if os.path.exists(h) and h not in HDR: HDR.add(h); cp(h, K + '/ext/' + h[3:])
 
-# The objects of the engine build that are made from the game: built by the user instead.
-GAME_OBJS = ('generated/data_sections_init.cpp.o', 'generated/guest_symbol_table.cpp.o',
-             'game/runtime_config_values.cpp.o', 'o/generated_blobs.o')
-
-def main():
-    if os.path.exists(OUT):
-        print('remove', OUT, 'first'); sys.exit(1)
-    os.makedirs(K)
-
-    # ---- engine: everything in tmp/nxrt except the game-made objects ----
-    objs = open(R + '/tmp/nxrt/objs.txt').read().split()
-    game = [o for o in objs if o.endswith(GAME_OBJS)]
-    assert len(game) == 4, game
-    rest = [o for o in objs if o not in game]
-    dep = [o for o in rest if re.search(r'/?o/(_deps|sdl|uam)|sqlite3|cryptopp|zstd|xxhash', '/' + o)]
-    own = [o for o in rest if o not in set(dep)]
-    for o in own: cp(R + '/tmp/nxrt/' + o, K + '/engine/' + o)
-    open(K + '/engine/own.txt', 'w').write('\n'.join(own))
-    ar = K + '/engine/libdeps.a'
-    open(R + '/tmp/kit_ar.rsp', 'w').write('\n'.join(R + '/tmp/nxrt/' + o for o in dep))
-    subprocess.run([LLVM + '/bin/llvm-ar.exe', 'rcs', ar, '@' + R + '/tmp/kit_ar.rsp'], check=True)
-    for a in glob.glob(R + '/tmp/nxdawn/**/*.a', recursive=True):
-        cp(a, K + '/engine/dawn/' + os.path.relpath(a, R + '/tmp/nxdawn').replace('\\', '/'))
-    print('engine:', len(own), 'objects,', len(dep), 'in libdeps.a')
-
-    # ---- compile lines of the game-made objects, paths made relative ----
-    nj = open(R + '/tmp/nxrt/build.ninja').read()
-    lines = {}
+def translated(g):
+    X = f'{T}/tmp/nxrt_{g}'; E = f'{K}/{g}'; objs = open(X + '/objs.txt').read().split(); nj = open(X + '/build.ninja').read()
+    game = [o for o in objs if o.endswith(GAME_OBJS)]; assert len(game) == 4, game
+    rest = [o for o in objs if o not in game]; dep = [o for o in rest if re.search(r'^o/(_deps|sdl|uam)|sqlite3|cryptopp|zstd|xxhash', o)]
+    own = [o for o in rest if o not in set(dep)]; short = {o: f'{i:03}_{os.path.basename(o)}' for i, o in enumerate(own)}
+    D = deps(X)
+    for o in rest: assert not any(re.search(r'/(mp3recomp/game|mptrilogy/(game|tmp/(gen|shards)))', d) for d in D.get(o, [])), o
+    for o in own: cp(f'{X}/{o}', f'{E}/o/{short[o]}')
+    put(E + '/own.txt', '\n'.join('o/' + short[o] for o in own)); ar(E + '/libdeps.a', [f'{X}/{o}' for o in dep])
+    lines = []
     for o in game:
         m = re.search(r'^build ' + re.escape(o) + r': (\w+) (\S+)\n  d = (.*)\n  i = (.*)$', nj, re.M)
-        lines[o] = m.groups()
-    # headers those objects and the shards read
-    hdr = set()
-    for d, objsel in ((R + '/tmp/nxrt', set(game)), (R + '/tmp/nxbuild', None)):
-        cur = None; keep = False
-        for ln in subprocess.run([NINJA, '-C', d, '-t', 'deps'], capture_output=True, text=True).stdout.splitlines():
-            if ln and not ln.startswith(' '):
-                cur = ln.split(':')[0]; keep = objsel is None or cur in objsel
-            elif keep and ln.strip():
-                hdr.add(ln.strip().replace('\\', '/'))
-    n = 0
-    for h in sorted(hdr):
-        if h.startswith(R + '/wiicompiled/generated') or '/tmp/p3shards' in h or 'p3gen' in h or h.startswith(DKP) \
-                or h.startswith(LLVM) or not os.path.exists(h):
-            continue
-        cp(h, K + '/src/' + h[len(R) + 1:]); n += 1
-    print('headers:', n)
-    for o, (rule, src, d, i) in lines.items():
-        pass
-    open(K + '/game_objects.txt', 'w').write('\n'.join(
-        '\t'.join((o, rule, src.replace('$:', ':'), d, i)) for o, (rule, src, d, i) in lines.items()))
-    # runtime_config_values.cpp is our own source
-    cp(R + '/wiicompiled/runtime/game/runtime_config_values.cpp', K + '/src/wiicompiled/runtime/game/runtime_config_values.cpp')
+        lines.append('\t'.join((os.path.basename(o), m[1], m[2].replace('$:', ':'), m[3], m[4])))
+        for h in D.get(o, []): header(h)
+    put(E + '/game_objects.txt', places('\n'.join(lines)))
+    header(T + '/wiicompiled/runtime/game/runtime_config_values.cpp')
+    DS = deps(f'{T}/tmp/nxbuild_{g}'); assert len(DS) > 50
+    for v in DS.values():
+        for h in v: header(h)
+    b = open(f'{T}/tmp/nxbuild_{g}/build.ninja').read(); r = re.search(r'^  command = (.*)$', b, re.M)[1].replace(f'{T}/tmp/pgo/{g}.profdata', '{PROF}')
+    put(E + '/shard_command.txt', places(r))
+    if os.path.exists(f'{T}/tmp/pgo/{g}.profdata'): cp(f'{T}/tmp/pgo/{g}.profdata', E + '/play.profdata')
+    J = f'{T}/wiicompiled/projects/{g}'; cptree(J + '/native', E + '/project/native'); cptree(J + '/include', E + '/project/include')
+    y = open(J + '/recomp.yml').read().replace(R + '/game/', '@GAME@/').replace(f'root: {T}/tmp/gen_{g}', 'root: @GEN@'); assert ':/' not in y
+    put(E + '/project/recomp.yml.in', y)
+    sha = {f: hashlib.sha256(open(f'{R}/game/{f}', 'rb').read()).hexdigest() for f in ('main.dol',)}
+    sha['MAP.txt'] = hashlib.sha256('\n'.join(sorted({l.split()[0].lower() for l in open(R + '/game/MAP.txt') if l.strip() and l[0] != '#'})).encode()).hexdigest()
+    put(E + '/sha256.json', json.dumps(sha))
+    l = open(T + '/switch/link.py').read(); w = re.findall(r"--wrap=([A-Za-z_]\w*)'", l)
+    for m in re.findall(r"'--wrap='\+x for x in '([^']*)'\.split", l): w += m.split()
+    put(E + '/wraps.txt', '\n'.join(dict.fromkeys(w + open(T + '/switch/deko/wrap-symbols.txt').read().split())))
+    print(g, len(own), 'kept objects', len(dep), 'in libdeps.a')
 
-    # ---- translator, project file, natives (read for the native index), scripts ----
-    cptree(R + '/wiicompiled/translator/src/Translator.Cli/bin/Release/net8.0', OUT + '/tools/translator')
-    P = R + '/wiicompiled/projects/prime3'
-    cptree(P + '/native', K + '/project/native')
-    cptree(P + '/include', K + '/project/include')
-    yml = open(P + '/recomp.yml').read()
-    assert yml.count('D:/mp3recomp/game/') >= 76, 'unexpected recomp.yml paths'
-    yml = yml.replace('D:/mp3recomp/game/', '@GAME@/').replace('root: D:/mp3recomp/tmp/p3gen', 'root: @GEN@')
-    assert 'D:/' not in yml and 'C:/' not in yml, [l for l in yml.splitlines() if ':/' in l][:5]
-    open(K + '/project/recomp.yml.in', 'w', newline='\n').write(yml)
-    for s in ('mkmap.py', 'mkmap_rso.py', 'patch_shards.py'):
-        cp(R + '/scripts/' + s, K + '/scripts/' + s)
+def main():
+    if os.path.exists(OUT): print('move', OUT, 'away first'); sys.exit(1)
+    os.makedirs(K)
+    translated('prime3'); print('headers', len(HDR))
+    for a in glob.glob(R + '/tmp/nxdawn/**/*.a', recursive=True): cp(a, K + '/dawn/' + os.path.relpath(a, R + '/tmp/nxdawn').replace('\\', '/'))
+    # ---- scripts ----
+    for s in ('mkmap.py', 'mkmap_rso.py'): cp(f'{T}/scripts/{s}', f'{K}/scripts/{s}')
+    ps = open(T + '/scripts/patch_shards.py').read(); a = "g=sys.argv[1]; D=f'D:/mptrilogy/tmp/shards_{g}/base_common/'"; assert ps.count(a) == 1
+    b = "PLACES='../wiicompiled/projects/prime3/include/prime3_patch_places.txt'"; assert ps.count(b) == 1
+    put(K + '/scripts/patch_shards.py', ps.replace(a, "g=sys.argv[1]; D=sys.argv[2].replace('\\\\','/')+'/base_common/'").replace(b, "PLACES='../prime3/project/include/prime3_patch_places.txt'"))
     cp(R + '/KartPadNX/aio/pipeline/nxtools.py', K + '/scripts/nxtools.py')
-    mh = __import__('hashlib').sha256(open(R + '/game/MAP.txt', 'rb').read()).hexdigest()
-    open(K + '/build.py', 'w', newline='\n').write(open(R + '/kit/files/build.py').read().replace('@MAP_SHA256@', mh))
-    ps = open(K + '/scripts/patch_shards.py').read()
-    ps2 = ps.replace("D='D:/mp3recomp/tmp/p3shards/base_common/'", "D=sys.argv[1].replace('\\\\','/').rstrip('/')+'/base_common/'")
-    assert ps2 != ps; open(K + '/scripts/patch_shards.py', 'w', newline='\n').write(ps2)
-    cp(R + '/kit/files/bnr_icon.py', K + '/scripts/bnr_icon.py')
-    cp(R + '/kit/files/icon.ps1', K + '/scripts/icon.ps1')
-    cp(R + '/kit/files/Build.cmd', OUT + '/Build.cmd')
-    cp(R + '/kit/files/README.txt', OUT + '/README.txt')
-    if os.path.exists(R + '/tmp/pgo/switch.profdata'):
-        cp(R + '/tmp/pgo/switch.profdata', K + '/switch.profdata')
-    cp(R + '/switch/deko/wrap-symbols.txt', K + '/wrap-symbols.txt')
-
-    # ---- files for the card ----
-    C = K + '/card'
+    F = KIT + '/files'; cp(F + '/build.py', K + '/build.py')
+    for f in ('Build.cmd', 'README.txt'): cp(f'{F}/{f}', f'{OUT}/{f}')
+    for f in ('bnr_icon.py', 'icon.ps1'): cp(f'{F}/{f}', f'{K}/scripts/{f}')
+    # ---- files for the card, with the shaders prepared ahead (compiled shaders and numbers only) ----
+    S = R + '/tmp/nxsd/switch/prime3'; C = K + '/card/prime3'
+    for f in ('dsp_coef.bin', 'initial_dksh_cache.bin', 'shaders_prime3.bin', 'portable.txt', 'UserData/Config.toml'): cp(f'{S}/{f}', f'{C}/{f}')
     cp(R + '/wiicompiled/runtime/assets/dsp/dsp_coef.bin', C + '/dsp_coef.bin')
-    open(C + '/portable.txt', 'w').write('Portable root: user state goes to UserData here.\n')
-    open(C + '/perf.cfg', 'w').write('')
-    # ---- tools: clang/lld, Python, .NET runtime, ninja, nodtool ----
-    T = OUT + '/tools'
-    for b in ('clang.exe', 'clang++.exe', 'clang-22.exe', 'clang-target-wrapper.exe', 'ld.lld.exe', 'lld.exe',
-              'llvm-ar.exe', 'llvm-profdata.exe', 'libLLVM-22.dll', 'libclang-cpp.dll', 'libc++.dll',
-              'libunwind.dll', 'libwinpthread-1.dll'):
-        if os.path.exists(LLVM + '/bin/' + b): cp(LLVM + '/bin/' + b, T + '/llvm/bin/' + b)
-    v = os.path.basename(glob.glob(LLVM + '/lib/clang/*')[0])
-    cptree(f'{LLVM}/lib/clang/{v}/include', f'{T}/llvm/lib/clang/{v}/include')
-    cp(LLVM + '/LICENSE.TXT', OUT + '/LICENSES/llvm-mingw.txt')
-    cptree(LLVM + '/python', T + '/python', ignore=shutil.ignore_patterns('test', 'tests', 'idlelib', 'tkinter',
-                                                                          'turtledemo', '__pycache__', '*.a', 'pkgconfig'))
-    for b in ('libpython3.14.dll', 'libpython3.dll', 'libffi-8.dll', 'libwinpthread-1.dll'):
-        cp(LLVM + '/bin/' + b, T + '/python/bin/' + b)
-    D = R + '/tools/dotnet'
-    for f in ('dotnet.exe', 'LICENSE.txt', 'ThirdPartyNotices.txt'): cp(D + '/' + f, T + '/dotnet/' + f)
-    cptree(D + '/host', T + '/dotnet/host')
-    rv = sorted(os.listdir(D + '/shared/Microsoft.NETCore.App'))[-1]
-    cptree(f'{D}/shared/Microsoft.NETCore.App/{rv}', f'{T}/dotnet/shared/Microsoft.NETCore.App/{rv}')
-    cp(NINJA, T + '/ninja.exe'); cp(R + '/tools/nodtool/nodtool.exe', T + '/nodtool.exe')
+    cptree(S + '/wii_bootstrap', C + '/wii_bootstrap') # the empty system files a first start copies into UserData/NAND
+    put(C + '/perf.cfg', 'fast_game 1\n'); cp(F + '/TEXTURES.txt', C + '/textures/READ_ME.txt'); put(C + '/textures/prime3/put_pack_here.txt', 'A texture pack for Metroid Prime 3 goes here, see READ_ME.txt one folder up.\n')
+    # ---- tools and licences: those of the last kit ----
+    cptree(OLD + '/tools', OUT + '/tools'); cp(R + '/wiicompiled/LICENSE', OUT + '/LICENSE'); cptree(OLD + '/LICENSES', OUT + '/LICENSES')
+    source(); print('kit at', OUT)
 
-    # ---- licences and our source (GPL-3.0: the source of what the kit contains) ----
-    cp(R + '/wiicompiled/LICENSE', OUT + '/LICENSE')
-    cp(R + '/wiicompiled/THIRD-PARTY-NOTICES.md', OUT + '/LICENSES/WiiCompiled-THIRD-PARTY-NOTICES.md')
-    cp(R + '/wiicompiled/aurora-main/LICENSE', OUT + '/LICENSES/aurora.txt')
-    cp(R + '/KartPadNX/LICENSE', OUT + '/LICENSES/KartPadNX.txt')
-    # source of everything in the kit that is ours or GPL (WiiCompiled with our changes, Aurora, KartPadNX parts,
-    # the Switch layer and scripts); no game files, no generated code
-    SRC = OUT + '/source'
-    git = 'C:/Program Files/Git/cmd/git.exe'
-    files = subprocess.run([git, '-C', R + '/wiicompiled', 'ls-files', '-co', '--exclude-standard'], capture_output=True,
-                           text=True, check=True).stdout.split('\n')
-    for f in files:
-        if f and not f.startswith('generated') and os.path.isfile(R + '/wiicompiled/' + f):
-            cp(R + '/wiicompiled/' + f, SRC + '/wiicompiled/' + f)
-    cptree(R + '/wiicompiled/aurora-main', SRC + '/wiicompiled/aurora-main', ignore=shutil.ignore_patterns('.git', 'build*'))
-    cptree(R + '/KartPadNX/switch/uam', SRC + '/KartPadNX/switch/uam', ignore=shutil.ignore_patterns('.git'))
-    cp(R + '/KartPadNX/aio/pipeline/nxtools.py', SRC + '/KartPadNX/aio/pipeline/nxtools.py')
-    for d in ('src', 'deko', 'sdlcfg', 'patches'):
-        cptree(R + '/switch/' + d, SRC + '/switch/' + d)
-    for f in glob.glob(R + '/switch/*.*'):
-        if not f.endswith(('.jpg', '.png')): cp(f, SRC + '/switch/' + os.path.basename(f))
-    cptree(R + '/scripts', SRC + '/scripts', ignore=shutil.ignore_patterns('__pycache__'))
-    cp(R + '/kit/make_kit.py', SRC + '/kit/make_kit.py'); cptree(R + '/kit/files', SRC + '/kit/files')
-    print('kit at', OUT)
+def source():
+    SRC = OUT + '/source'; no = shutil.ignore_patterns('.git', 'build*', '__pycache__', '*.png', '*.jpg', '*.wav')
+    for f in subprocess.run([GIT, '-C', T + '/wiicompiled', 'ls-files', '-co', '--exclude-standard'], capture_output=True, text=True, check=True).stdout.split('\n'):
+        if f and os.path.isfile(f'{T}/wiicompiled/{f}') and not f.startswith(('generated', 'projects/mp1/', 'projects/mp2/', 'projects/mp3/', 'projects/fe/')): cp(f'{T}/wiicompiled/{f}', f'{SRC}/wiicompiled/{f}')
+    cp(T + '/wiicompiled/projects/mp3/native/port_textures.cpp', SRC + '/wiicompiled/projects/mp3/native/port_textures.cpp')
+    cptree(T + '/wiicompiled/aurora-main', SRC + '/wiicompiled/aurora-main', no)
+    cptree(R + '/KartPadNX/switch/uam', SRC + '/KartPadNX/switch/uam', shutil.ignore_patterns('.git')); cp(R + '/KartPadNX/aio/pipeline/nxtools.py', SRC + '/KartPadNX/aio/pipeline/nxtools.py')
+    for d in ('src', 'deko', 'sdlcfg', 'prompts'): cptree(f'{T}/switch/{d}', f'{SRC}/switch/{d}', no)
+    cptree(R + '/switch/patches', SRC + '/switch/patches', no)
+    for f in ('gen_ninja.py', 'gen_runtime.py', 'link.py', 'build_prime3.txt', 'dawn_config.sh'): cp(f'{T}/switch/{f}', f'{SRC}/switch/{f}')
+    for f in ('mkmap.py', 'mkmap_rso.py', 'patch_shards.py', 'translate.sh', 'configure.sh', 'sdkmatch.py'): cp(f'{T}/scripts/{f}', f'{SRC}/scripts/{f}')
+    cp(KIT + '/make_kit.py', SRC + '/kit/make_kit.py'); cptree(KIT + '/files', SRC + '/kit/files', shutil.ignore_patterns('__pycache__')) # not `no`: it would drop build.py and Build.cmd
 
-if __name__ == '__main__':
-    main()
+if __name__ == '__main__': main()

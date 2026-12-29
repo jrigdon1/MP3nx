@@ -51,6 +51,7 @@ function(mkw_configure_object_target target)
     target_include_directories(${target} PRIVATE
         "${MKW_RUNTIME_SOURCE_DIR}/include"
         "${MKW_RUNTIME_SOURCE_DIR}/src"
+        ${MKW_RUNTIME_SOURCE_DIR}/../../tmp/inc_${RECOMP_GAME}  # generated/RuntimeConfig.h of this program
         # Workspace root, so translator output is spelled "generated/<x>.h"
         # instead of a ../ chain whose depth depends on the includer.
         "${MKW_RUNTIME_SOURCE_DIR}/.."

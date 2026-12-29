@@ -707,7 +707,13 @@ static void LoadTexObjImpl(uint32_t oa, uint32_t tid) {
     }
 }
 
+#if !defined(__SWITCH__)
+extern void (*g_gxTrace)(uint32_t kind, uint32_t a, uint32_t b); // gx_dl.cpp
+#endif
 extern "C" void GX__LoadTexObj_80170f2c(uint32_t oa, uint32_t tid) {
+#if !defined(__SWITCH__)
+    if (g_gxTrace) { g_gxTrace(2, oa, tid); if (g_gxDrop && !GxWorker::detail::t_onWorker) return; }
+#endif
     // Inline and deferred loads use the same complete call-time snapshot.
     std::optional<TexObjBytes> bytes;
     if (tid < g_boundTexMaps.size()) {

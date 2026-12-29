@@ -250,6 +250,8 @@ inline std::optional<GuestPlacement> ReserveBelowArena(uint32_t arenaLo,
 
 #if defined(__SWITCH__)
 int prime_switch_disc_read(const std::string& path, uint64_t offset, uint32_t length, uint8_t* to); // src/switch/disc_read_switch.cpp
+bool prime_switch_disc_ready(const std::string& path, uint64_t offset, uint32_t length);
+extern thread_local bool t_discHelper;
 #endif
 
 namespace DvdReadContract {

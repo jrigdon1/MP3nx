@@ -637,7 +637,14 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
     }
   }
   if (g_gxState.alphaCompare) {
-    config.shaderConfig.alphaCompare = g_gxState.alphaCompare;
+    auto& compare = config.shaderConfig.alphaCompare;
+    compare = g_gxState.alphaCompare;
+    // One real threshold. 0 and 255 stay in the shader: there a comparison can be always or never true.
+    if ((compare.comp1 == GX_ALWAYS || compare.comp1 == GX_NEVER) && compare.ref0 > 0 && compare.ref0 < 255 &&
+        compare.comp0 != GX_ALWAYS && compare.comp0 != GX_NEVER) {
+      compare.ref0 = AlphaRefDynamic;
+      compare.ref1 = 0;
+    }
   }
   const auto cullMode = config.shaderConfig.lineMode == 0 ? g_gxState.cullMode : GX_CULL_NONE;
   const auto [polygonOffset, polygonOffsetScale] = polygon_offset_for_cull_mode(cullMode);
@@ -654,23 +661,23 @@ void populate_pipeline_config(PipelineConfig& config, GXPrimitive primitive, GXV
     }
     return factor;
   };
-  config = {
-      .shaderConfig = config.shaderConfig,
-      .depthFunc = g_gxState.depthFunc,
-      .cullMode = cullMode,
-      .blendMode = g_gxState.blendMode,
-      .blendFacSrc = blendFactor(g_gxState.blendFacSrc),
-      .blendFacDst = blendFactor(g_gxState.blendFacDst),
-      .blendOp = g_gxState.blendOp,
-      .dstAlpha = alphaUpdate ? g_gxState.dstAlpha : UINT32_MAX,
-      .polygonOffsetBits = std::bit_cast<uint32_t>(polygonOffset),
-      .polygonOffsetScaleBits = std::bit_cast<uint32_t>(polygonOffsetScale),
-      .polygonOffsetClampBits = std::bit_cast<uint32_t>(g_gxState.clamp),
-      .depthCompare = g_gxState.depthCompare,
-      .depthUpdate = g_gxState.depthUpdate,
-      .alphaUpdate = alphaUpdate,
-      .colorUpdate = g_gxState.colorUpdate,
-  };
+  // Field by field: building it anew copied the shader part (most of 1 KiB) twice.
+  config.version = GXPipelineConfigVersion;
+  config.msaaSamples = 1;
+  config.depthFunc = g_gxState.depthFunc;
+  config.cullMode = cullMode;
+  config.blendMode = g_gxState.blendMode;
+  config.blendFacSrc = blendFactor(g_gxState.blendFacSrc);
+  config.blendFacDst = blendFactor(g_gxState.blendFacDst);
+  config.blendOp = g_gxState.blendOp;
+  config.dstAlpha = alphaUpdate ? g_gxState.dstAlpha : UINT32_MAX;
+  config.polygonOffsetBits = std::bit_cast<uint32_t>(polygonOffset);
+  config.polygonOffsetScaleBits = std::bit_cast<uint32_t>(polygonOffsetScale);
+  config.polygonOffsetClampBits = std::bit_cast<uint32_t>(g_gxState.clamp);
+  config.depthCompare = g_gxState.depthCompare;
+  config.depthUpdate = g_gxState.depthUpdate;
+  config.alphaUpdate = alphaUpdate;
+  config.colorUpdate = g_gxState.colorUpdate;
 }
 
 GXBindGroups build_bind_groups(const ShaderInfo& info) noexcept {

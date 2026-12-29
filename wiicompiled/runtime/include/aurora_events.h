@@ -95,6 +95,7 @@ inline void ProcessAuroraEvents(const AuroraEvent* events) {
             }
             break;
         case AURORA_WINDOW_RESIZED:
+#if !defined(__SWITCH__) // there only the picture size steps end here (resolution_switch.cpp); writing the settings file stops the game for 0.2 s
             if (aurora_get_display_mode() == AURORA_DISPLAY_MODE_WINDOWED &&
                 event->windowSize.width != 0 && event->windowSize.height != 0) {
                 WindowPlacementPersistence::width = event->windowSize.width;
@@ -102,6 +103,7 @@ inline void ProcessAuroraEvents(const AuroraEvent* events) {
                 WindowPlacementPersistence::sizeDirty = true;
                 WindowPlacementPersistence::changedAt = std::chrono::steady_clock::now();
             }
+#endif
             surfaceChanged = true;
             break;
         case AURORA_DISPLAY_SCALE_CHANGED:

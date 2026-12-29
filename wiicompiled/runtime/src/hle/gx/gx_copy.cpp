@@ -204,7 +204,14 @@ void ExecuteCopyTex(uint32_t da, uint32_t c, const TexCopyState& copy) {
 }
 } // namespace
 
+static uint32_t g_lastCopyTexDest = 0; // game thread; see Prime3_UnLock
+bool TakeLastCopyTexDest(uint32_t addr) { // true once, right after a copy into addr
+    if (g_lastCopyTexDest == 0 || CanonicalizeGxMainRamAddress(addr) != g_lastCopyTexDest) return false;
+    g_lastCopyTexDest = 0;
+    return true;
+}
 extern "C" void GX__CopyTex_8016fd74(uint32_t da, uint32_t c) {
+    g_lastCopyTexDest = CanonicalizeGxMainRamAddress(da);
     // Begin the frame first so a deferred begin reaches the worker before the copy.
     EnsureAuroraFrameActive();
     // Nothing on the game thread reads the copy back, so it is recorded like a draw: the worker

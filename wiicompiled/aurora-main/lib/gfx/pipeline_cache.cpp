@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdio>
 #include <algorithm>
+#include <cstdlib>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -768,6 +769,12 @@ static void seed_pipeline_cache() {
   }
 }
 
+// The Trilogy's four programs share one folder on the Switch; each warms only its own pipelines at start (main_switch.cpp sets the name).
+static std::string pipeline_cache_name() {
+  const char* program = std::getenv("PRIME_PROGRAM");
+  return program != nullptr ? std::string("pipeline_cache_") + program + ".db" : std::string("pipeline_cache.db");
+}
+
 static bool prepare_pipeline_cache_db() {
   if (g_pipelineCacheBroken) {
     return false;
@@ -776,7 +783,7 @@ static bool prepare_pipeline_cache_db() {
     return true;
   }
 
-  const auto path = io::fs_path_to_string(io::fs_path_from_string(g_config.cachePath) / "pipeline_cache.db");
+  const auto path = io::fs_path_to_string(io::fs_path_from_string(g_config.cachePath) / pipeline_cache_name());
 #if defined(AURORA_GFX_DEKO3D)
   // SQLite's own file access never worked on a real console. The database lives in memory; the file is read here and
   // written whole by save_pipeline_cache_file.
@@ -1392,6 +1399,10 @@ static thread_local bool t_requireReadyPipelines = false;
 // every draw in the screen pass wait for every shader still building, up to 1.6 s. 0 = wait as long as needed.
 extern "C" int kartpad_opt(const char* key, int fallback) __attribute__((weak));
 static thread_local std::chrono::steady_clock::time_point t_readyDeadline{};
+// Trilogy build 4: the 50 ms are for all passes of half a second together. Prime 1 has a dozen such passes per picture, and each used to
+// wait its own 50 ms: stops of 250-360 ms on the console.
+static thread_local std::chrono::steady_clock::time_point t_waitWindow{};
+static thread_local std::chrono::steady_clock::duration t_waited{};
 static int ready_wait_ms() {
   static const int ms = kartpad_opt ? kartpad_opt("ready_wait_ms", 50) : 50;
   return ms;
@@ -1401,7 +1412,14 @@ static int ready_wait_ms() {
 RequireReadyPipelinesScope::RequireReadyPipelinesScope(bool enabled) noexcept : m_previous(t_requireReadyPipelines) {
   t_requireReadyPipelines = enabled;
 #if defined(__SWITCH__)
-  if (enabled) t_readyDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ready_wait_ms());
+  if (enabled) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - t_waitWindow > std::chrono::milliseconds(500)) {
+      t_waitWindow = now;
+      t_waited = {};
+    }
+    t_readyDeadline = now + std::chrono::milliseconds(ready_wait_ms()) - t_waited;
+  }
 #endif
 }
 
@@ -1432,9 +1450,11 @@ bool get_pipeline(PipelineRef ref, CompiledPipeline& pipeline) {
       return g_pipelines.contains(ref) || !g_pendingPipelines.contains(ref) || g_pipelineThreadEnd;
     };
 #if defined(__SWITCH__)
-    if (ready_wait_ms() > 0)
+    if (ready_wait_ms() > 0) {
+      const auto before = std::chrono::steady_clock::now();
       g_pipelineReadyCv.wait_until(guard, t_readyDeadline, ready);
-    else
+      t_waited += std::chrono::steady_clock::now() - before;
+    } else
 #endif
       g_pipelineReadyCv.wait(guard, ready);
   }

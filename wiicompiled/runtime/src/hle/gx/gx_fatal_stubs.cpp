@@ -176,7 +176,9 @@ GX_FATAL_STUB(801724f8, "GX__InitFogAdjTable_801724f8") PPC_NATIVE_OVERRIDE_VOID
 GX_FATAL_STUB(80172fd8, "__GX__SetProjection_80172fd8") PPC_NATIVE_OVERRIDE_VOID(80172fd8, gx_stub_80172fd8, (CpuContext* ctx), (ctx));
 GX_FATAL_STUB(801732e8, "__GX__SetViewport_801732e8") PPC_NATIVE_OVERRIDE_VOID(801732e8, gx_stub_801732e8, (CpuContext* ctx), (ctx));
 GX_FATAL_STUB(80173544, "__GX__SetMatrixIndex_80173544") PPC_NATIVE_OVERRIDE_VOID(80173544, gx_stub_80173544, (CpuContext* ctx), (ctx));
-GX_FATAL_STUB(801735cc, "GX__SetGPMetric_801735cc") PPC_NATIVE_OVERRIDE_VOID(801735cc, gx_stub_801735cc, (CpuContext* ctx), (ctx));
+// Performance counters only (no drawing state). Metroid Prime 1 selects them at start-up (0x80353314); there are none here.
+extern "C" void gx_stub_801735cc(CpuContext*) {}
+PPC_NATIVE_OVERRIDE_VOID(801735cc, gx_stub_801735cc, (CpuContext* ctx), (ctx));
 GX_FATAL_STUB(801736f4, "GX__SetGPMetric_switch_801736f4") PPC_NATIVE_OVERRIDE_VOID(801736f4, gx_stub_801736f4, (CpuContext* ctx), (ctx));
 GX_FATAL_STUB(801736f8, "GX__SetGPMetric_caseD_0_801736f8") PPC_NATIVE_OVERRIDE_VOID(801736f8, gx_stub_801736f8, (CpuContext* ctx), (ctx));
 GX_FATAL_STUB(80173718, "GX__SetGPMetric_caseD_1_80173718") PPC_NATIVE_OVERRIDE_VOID(80173718, gx_stub_80173718, (CpuContext* ctx), (ctx));

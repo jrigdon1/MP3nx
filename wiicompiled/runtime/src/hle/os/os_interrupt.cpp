@@ -60,10 +60,16 @@ inline void UpdateCurrentContextInterruptFlag(bool enabled)
 }
 } // namespace
 
+extern bool g_dvdCallbacksDeferred; // dvd.cpp: disc reads finished while interrupts were off
+void DVD_HLE_DeliverDeferredCallbacks();
+
+uint32_t g_interruptsOffLr = 0; // who switched them off last (reported by the retrace delivery when they stay off)
+
 // Minimal, host-side replacements for early OS interrupt/exception helpers.
 extern "C" int32_t OS__DisableInterrupts_801a65ac()
 {
     const bool previous = SwapInterruptsEnabled(false);
+    if (previous) if (const CpuContext* cpu = TryGetCpuContext()) g_interruptsOffLr = cpu->lr;
     UpdateCurrentContextInterruptFlag(false);
     return previous ? 1 : 0;
 }
@@ -72,6 +78,7 @@ extern "C" int32_t OS__RestoreInterrupts_801a65d4(int32_t level)
 {
     const bool prev = SwapInterruptsEnabled(level != 0);
     UpdateCurrentContextInterruptFlag(level != 0);
+    if (level != 0 && g_dvdCallbacksDeferred) DVD_HLE_DeliverDeferredCallbacks();
     return prev ? 1 : 0;
 }
 
@@ -79,6 +86,7 @@ extern "C" int32_t OS__EnableInterrupts_801a65c0()
 {
     const bool prev = SwapInterruptsEnabled(true);
     UpdateCurrentContextInterruptFlag(true);
+    if (g_dvdCallbacksDeferred) DVD_HLE_DeliverDeferredCallbacks();
     return prev ? 1 : 0;
 }
 

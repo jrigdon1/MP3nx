@@ -1,6 +1,10 @@
 // Sampling profiler for the game thread, with the result as text in the log (switch/prof.py reads it).
 // A thread on another core stops the game thread some 700 times a second, notes where it is, and lets it go on.
 // While it is stopped nothing here may take a lock or allocate: the game may hold any of them.
+// The folder on the card: the Trilogy's, or prime3 for the standalone Prime 3 (switch/gen_runtime.py).
+#ifndef PRIME_FOLDER
+#define PRIME_FOLDER "primetrilogy"
+#endif
 #include "prof_switch.h"
 
 #include <switch.h>
@@ -19,7 +23,15 @@ namespace GuestFlat { extern __attribute__((visibility("hidden"))) uint8_t* gFla
 
 unsigned CpuHz();
 namespace {
-constexpr u32 kTextEnd = 0x4800000;
+// How long this program's code is: the four programs differ, and reading behind the end is a crash.
+u32 TextEnd() {
+    static const u32 end = [] {
+        MemoryInfo info{};
+        u32 page = 0;
+        return R_SUCCEEDED(svcQueryMemory(&info, &page, reinterpret_cast<u64>(_start))) ? static_cast<u32>(info.addr + info.size - reinterpret_cast<u64>(_start)) : 0u;
+    }();
+    return end;
+}
 constexpr u32 kSlots = 1u << 17;
 // The level is recorded in four blocks, at the normal and the raised processor speed in turn, so that a scene
 // that gets heavier or lighter with time does not favour either.
@@ -38,7 +50,7 @@ double g_threshold = 25.0; // ms: the menus stay below 18 on the console, Norion
 
 bool IsReturnAddress(u64 value, u32* out) {
     const u64 off = value - reinterpret_cast<u64>(_start);
-    if (off < 4 || off >= kTextEnd || (off & 3)) return false;
+    if (off < 4 || off >= TextEnd() || (off & 3)) return false;
     u32 insn;
     std::memcpy(&insn, _start + off - 4, 4);
     if ((insn & 0xFC000000) != 0x94000000 && (insn & 0xFFFFFC1F) != 0xD63F0000) return false;
@@ -131,10 +143,10 @@ void Sampler(Handle game) {
         const u64 lr = ctx.lr - reinterpret_cast<u64>(_start);
         const bool level = g_level.load(std::memory_order_relaxed) != 0;
         Phase& p = g_phase[!level ? 0 : blocks.Fast() ? 2 : 1];
-        Add(p, pc < kTextEnd ? static_cast<u32>(pc) : 0xFFFFFFFCu, lr < kTextEnd ? static_cast<u32>(lr) : 0);
+        Add(p, pc < TextEnd() ? static_cast<u32>(pc) : 0xFFFFFFFCu, lr < TextEnd() ? static_cast<u32>(lr) : 0);
         if (chain) {
             Chain& c = g_chain[g_chains++];
-            c.pc = pc < kTextEnd ? static_cast<u32>(pc) : 0;
+            c.pc = pc < TextEnd() ? static_cast<u32>(pc) : 0;
             int n = 0;
             u32 at;
             if (IsReturnAddress(ctx.lr, &at)) c.at[n++] = at;
@@ -234,7 +246,7 @@ void ProfSpeedChecks() {
 }
 
 void ProfStart(unsigned gameThread) {
-    if (FILE* f = std::fopen("/switch/prime3/prof_ms.txt", "r")) { // test aid for the emulator, whose times differ
+    if (FILE* f = std::fopen("/switch/" PRIME_FOLDER "/prof_ms.txt", "r")) { // test aid for the emulator, whose times differ
         std::fscanf(f, "%lf", &g_threshold);
         std::fclose(f);
     }

@@ -1,4 +1,8 @@
 // What switch/deko (KartPadNX's deko3d layer) expects from the program around it.
+// The folder on the card: the Trilogy's, or prime3 for the standalone Prime 3 (switch/gen_runtime.py).
+#ifndef PRIME_FOLDER
+#define PRIME_FOLDER "primetrilogy"
+#endif
 #include "log_switch.h"
 
 #include <switch.h>
@@ -18,11 +22,11 @@ extern "C" int kartpad_thread_apply(int, int) {
     return 0;
 }
 
-// Optional settings, one "name number" a line in sd:/switch/prime3/perf.cfg (the names are in switch/deko).
+// Optional settings, one "name number" a line in sd:/switch/primetrilogy/perf.cfg (the names are in switch/deko).
 extern "C" int kartpad_opt(const char* key, int fallback) {
     static const std::map<std::string, int> options = [] {
         std::map<std::string, int> m;
-        if (FILE* f = std::fopen("sdmc:/switch/prime3/perf.cfg", "r")) {
+        if (FILE* f = std::fopen("sdmc:/switch/" PRIME_FOLDER "/perf.cfg", "r")) {
             char name[64], line[160];
             int value;
             while (std::fgets(line, sizeof line, f))

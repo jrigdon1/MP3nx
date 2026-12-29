@@ -246,7 +246,6 @@ void WorkerMain() {
     for (;;) {
         uint64_t head = g_head.load(std::memory_order_acquire);
         if (head == tail) {
-            AuroraPublishMeshes(); // nothing more to come for now: ready-made meshes may still be waiting for company
             const auto spinUntil = std::chrono::steady_clock::now() + kIdleSpin;
             while (head == tail) {
                 for (int spin = 0; spin < 64 && head == tail; ++spin) {
@@ -288,6 +287,9 @@ void WorkerMain() {
                 }
             }
             tail += header->size;
+            // Nothing more to come for now: ready-made meshes may still be waiting for company. Before g_tail: once Sync() returns, the
+            // game thread may drain the stream itself, and a late publish from here set its mark back, so both sides waited for ever.
+            if (tail == g_head.load(std::memory_order_acquire)) AuroraPublishMeshes();
             g_tail.store(tail, std::memory_order_seq_cst);
             if (tail >= g_waitTarget.load(std::memory_order_seq_cst)) {
                 std::lock_guard lock{g_tailMutex};

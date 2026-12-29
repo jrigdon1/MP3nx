@@ -8,7 +8,7 @@ yml, mapf = sys.argv[1:3]
 mods=re.findall(r'path: (\S+\.rso), format: rso, load_address: (0x[0-9A-Fa-f]+)', open(yml).read())
 starts=set(); cnt={'hdr':0,'ptr':0,'export':0,'after_ret':0,'sel':0}
 sel=re.search(r'rso_static:\s*\n\s*path: (\S+)',open(yml).read()).group(1); b=open(sel,'rb').read()
-selbase={1:0x80004000,2:0x80006EA0}  # .init, .text (recomp.yml rso_static section_addresses)
+selbase={int(k):int(v,16) for k,v in re.findall(r"\"([12])\": \"(0x\w+)\"",open(yml).read())}
 exs,exssz=struct.unpack_from('>II',b,0x40)
 for i in range(exssz//16):
     no,val,sec,hsh=struct.unpack_from('>4I',b,exs+16*i)

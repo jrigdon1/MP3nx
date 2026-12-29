@@ -67,7 +67,9 @@ void ShowRuntimeFatalPopup(std::string_view category, std::string_view details) 
 // The game's translated entry point (the DOL's entry, __start). The products always boot here, so
 // this is applied as the default while parsing the command line; there is no
 // flag to override it.
-#if defined(RECOMP_GAME_PRIME3)
+#if defined(RECOMP_TRILOGY)
+inline constexpr uint32_t kDefaultEntryAddress = 0x800060A4u;  // all four Trilogy programs
+#elif defined(RECOMP_GAME_PRIME3)
 inline constexpr uint32_t kDefaultEntryAddress = 0x80006320u;  // Metroid Prime 3 (RM3E01)
 #else
 inline constexpr uint32_t kDefaultEntryAddress = 0x800060A4u;  // Mario Kart Wii

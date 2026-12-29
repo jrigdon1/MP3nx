@@ -110,8 +110,22 @@ public:
 
 // Records the enclosing call for the GX worker and returns, or falls through when it should run
 // here (worker thread, inline scope, worker disabled).
+#if !defined(__SWITCH__)
+extern void (*g_gxTrace)(uint32_t kind, uint32_t a, uint32_t b); // PC test of native drawing code (hle/gx/gx_dl.cpp)
+extern bool g_gxDrop; // and with made-up data: nothing of it reaches the graphics chip
+template <typename... T> inline void GxTraceCall(const char* name, T... args) {
+    uint32_t n = 2166136261u, h = 2166136261u;
+    for (const char* c = name; *c; ++c) n = (n ^ static_cast<uint8_t>(*c)) * 16777619u;
+    ((h = (h ^ static_cast<uint32_t>(args)) * 16777619u), ...);
+    g_gxTrace(4, n, h);
+}
+#define GX_TRACE_CALL(fn, ...) if (g_gxTrace && !GxWorker::detail::t_onWorker) { GxTraceCall(#fn, __VA_ARGS__); if (g_gxDrop) return; }
+#else
+#define GX_TRACE_CALL(fn, ...) (void)0
+#endif
 #define GX_DEFER_CALL(fn, ...)                                                                     \
     do {                                                                                           \
+        GX_TRACE_CALL(fn, __VA_ARGS__);                                                            \
         if (GxWorker::ShouldDefer()) {                                                             \
             GxWorker::Submit([=] { fn(__VA_ARGS__); });                                            \
             return;                                                                                \

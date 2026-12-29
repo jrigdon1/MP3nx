@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <ctime>
 #include <cstdint>
 #include <filesystem>
@@ -217,6 +218,8 @@ inline bool Ensure(const std::filesystem::path& root, std::string& error,
     if (written) {
 #ifdef _WIN32
         published = MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+#elif defined(__SWITCH__)
+        published = std::rename(temporary.c_str(), path.c_str()) == 0; // the card has no hard links, and nobody else writes
 #else
         published = ::link(temporary.c_str(), path.c_str()) == 0;
 #endif

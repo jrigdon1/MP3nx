@@ -10,6 +10,7 @@
 #include <string>
 #include <thread>
 
+#include "trilogy_handover.h"
 #include "abi_bridge.h"
 #include "memory.h"
 #include "hle_stubs.h"
@@ -154,6 +155,7 @@ PPC_NATIVE_OVERRIDE(8019F33C, OS__GetConsoleType_8019f33c, uint32_t, (uint32_t r
 // Cold Boot (0).
 extern "C" uint32_t OSGetResetCode_801a8a50()
 {
+    if (const uint32_t code = TrilogyHandover::ResetCode()) return code; // started by another of the Trilogy's programs
     // Log occasionally just to track boot flow
     static bool logged = false;
     if (!logged) {

@@ -436,7 +436,15 @@ void VI_HLE_PollRetrace(CpuContext* ctx) {
 
 uint32_t VI_HLE_RetraceCount() { return g_vi.retraceCount; }
 
+extern uint32_t g_interruptsOffLr; // os_interrupt.cpp
 void VI_HLE_ProcessRetracesDeferred(int maxToProcess) {
+    // A retrace that never arrives makes the game time out on every frame: say once why.
+    static int refused = 0;
+    if (OS_HLE_InterruptsEnabled() && !VI_HLE_IsAdvancingRetrace()) refused = 0;
+    else if (++refused == 100)
+        RT_LOGF(RT_TAG_VI, "no retraces delivered for 100 tries: %s; interrupts last switched off from 0x%08X, thread 0x%08X\n",
+                OS_HLE_InterruptsEnabled() ? "a retrace is still in progress" : "interrupts are off", g_interruptsOffLr,
+                Memory::Read32(0x800000E4u));
     if (maxToProcess <= 0 || !OS_HLE_InterruptsEnabled()) {
         return;
     }

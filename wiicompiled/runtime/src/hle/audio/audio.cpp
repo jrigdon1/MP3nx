@@ -540,11 +540,15 @@ int64_t ConsumeAudioPollDeltaMicros()
 void Audio_HLE_Poll(CpuContext* ctx)
 {
     MusicAttenuation::TickGuest();
+    GuestInterruptStateScope interruptState; // the scheduler's idle loop calls this directly
     Audio_HLE_Tick(ctx, static_cast<uint32_t>(ConsumeAudioPollDeltaMicros()));
 }
 
+void DVD_HLE_DeliverDeferredCallbacks(); // dvd.cpp
+
 void Audio_HLE_PollDeferred()
 {
+    DVD_HLE_DeliverDeferredCallbacks();
     if (!OS_HLE_InterruptsEnabled()) {
         // Leave the elapsed interval unconsumed so the next poll still sees it.
         return;

@@ -39,7 +39,11 @@ constexpr uint64_t ObjectCacheIdleFrames = 600;
 constexpr uint64_t StreamingChangeWindowFrames = 8;
 constexpr uint64_t StreamingIdleFrames = 120;
 constexpr bool AsyncTextureReplacements = true;
+#ifdef __SWITCH__
+constexpr uint32_t ReplacementThumbnailDim = 0; // a small copy of every file of a pack would be read from the card at the start
+#else
 constexpr uint32_t ReplacementThumbnailDim = 64;
+#endif
 constexpr uint64_t ReplacementPublishBudgetBytes = 12ull * 1024ull * 1024ull;
 
 size_t texture_source_size(u32 format, u32 width, u32 height, u32 mipCount) noexcept;

@@ -141,8 +141,14 @@ bool create_directories(const std::filesystem::path& path) noexcept {
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
   try {
 #endif
+#if defined(__SWITCH__) // this SDL has no folders of its own
+    std::error_code error;
+    std::filesystem::create_directories(path, error);
+    return std::filesystem::is_directory(path, error);
+#else
     const auto pathString = fs_path_to_string(path);
     return SDL_CreateDirectory(pathString.c_str());
+#endif
 #if defined(__cpp_exceptions) || defined(_CPPUNWIND)
   } catch (const std::exception& error) { return SDL_SetError("Failed to encode directory path: %s", error.what()); }
 #endif

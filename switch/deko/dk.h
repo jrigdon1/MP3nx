@@ -80,7 +80,9 @@ std::mutex& fence_mutex();
 void fence_submitted();  // under fence_mutex after submitting the frame command buffer (memory.cpp)
 StreamAlloc stream_alloc(uint32_t size, uint32_t alignment);  // this frame's slice; empty when full (logged)
 // Thread-safe: the FIFO thread creates Aurora's textures
-ImageAlloc image_alloc(uint32_t size, uint32_t alignment);
+// target: the GPU draws into it (screen copies, EFB). Those have chunks of their own: Eden's texture cache put a freed
+// screen copy's old picture back over a texture that later got the same address (Prime 1's comet trail as squares).
+ImageAlloc image_alloc(uint32_t size, uint32_t alignment, bool target = false);
 // Before dkImageLayoutInitialize of a block-linear 2D image whose level 0 is `rows` rows tall
 // (compressed: rows of blocks): deko3d 0.5.0 picks a tile its level-0 layout then shrinks, so 6-8-row
 // images (BC 24x24..32x32) overlap their next level unless the tile is set explicitly (SwitchWakerHD
@@ -192,7 +194,7 @@ struct PresentImage {
 bool present_acquire(PresentImage* image);
 void frame_present(PictureFn picture, void* user, const PresentImage* acquired = nullptr);
 // Opt-in, bounded GPU readbacks for black-frame diagnosis. Enabled by the file
-// sdmc:/switch/prime3/deko-capture.flag; inactive during normal runs.
+// sdmc:/switch/primetrilogy/deko-capture.flag; inactive during normal runs.
 bool capture_frame();
 void capture_image(const DkImageView& view, uint32_t width, uint32_t height,
                    DkImageFormat format, const char* label);

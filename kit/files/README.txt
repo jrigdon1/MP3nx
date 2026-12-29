@@ -30,6 +30,9 @@ rebuild a newer kit version without the disc image.
 Port options (press - and + together, at any time)
 - Language: English, German, French, Spanish or Italian, from the text on your own disc. Restart the game to see it.
   The voices stay English.
+- 60 fps: up to 60 pictures a second, less where a scene is too heavy. Off: a steady 30.
+- Show FPS: the number of pictures a second in a corner of the screen.
+- Texture pack: on or off, see below.
 - Joy-Con motion: on or off, for Joy-Cons taken off the console.
 - Joy-Con aiming speed: 0 to 500 percent (100 is normal; 0 leaves aiming to the right stick).
 - Show the buttons: what every button does, in handheld mode, with separate Joy-Cons and with a controller.
@@ -42,8 +45,10 @@ Controls
   the screen, X puts the pointer back in the middle. A fires, B or ZR jumps, ZL locks on, R or D-pad down fires a
   missile, Y or L is the Morph Ball, D-pad left (held) changes visors, D-pad right (held) is Hypermode. Flick the
   right one up to jump in the ball; flick the left one to throw the Grapple Lasso and pull it back to yank.
+- D-pad up (or -) opens the map and missions. In handheld mode and with a controller R fires a missile.
 - Levers and handles: move the right Joy-Con, tilt the console in handheld mode, or use the D-pad.
-- The prompts on the screen still show the Wii's buttons.
+- The prompts on the screen show the Switch's buttons for the way you play. Pictures and texts for levers still show the
+  Wii Remote.
 
 Miis
 The Miis you made on your Switch show up on the Mii screen of a new game and on the save slot. The Switch has more
@@ -51,27 +56,29 @@ hairstyles, face parts and colours than the Wii, so the game shows the closest m
 right, but it is there: yours come first in the list, before the six the game brings along.
 
 Texture packs
-Not supported: larger images cost the Switch too much performance and memory.
+Put a pack's files into switch/prime3/textures/prime3 on the SD card; READ_ME.txt in the textures folder says how. Files are
+named the way the Dolphin emulator names them, as .dds or .png. No pack is included. A pack needs more memory and can
+make loading slower.
 
-The first time you play, short stutters happen while the Switch prepares each new shader; they are saved on the SD
-card and go away as you play.
+Shader cache
+The kit includes a shader cache (compiled shaders, no game files), so there are fewer stutters. A new place can still
+stutter once while the Switch prepares a shader; it is then saved on the SD card.
 
 Settings: SD:/switch/prime3/perf.cfg, one "name value" per line, for example:
   look_invert 1      up/down inverted on the right stick, also when locked on
                      and on zip lines
   look_speed 120     look and aim speed of the right stick in percent (100 is normal)
-  steady 3           tries 60 fps where it fits, 30 elsewhere (without it: 30 at the normal clock)
+  button_icons 0     shows the Wii's buttons in the prompts again
+  texture_max 1024   larger DDS pictures of a texture pack are loaded at this size
+  texture_mb 384     memory for a texture pack, 64 to 768
+  fast_game 0        turns the rewritten, faster parts of the game off (for finding faults)
   miis 0             does not copy the Miis of the Switch
   shader_workers 2   threads that prepare shaders (1-3)
   texture_workers 1  threads that prepare textures ahead (0-2)
-The choices of the port options are in options.cfg next to it. A log of the last run is written to
+The choices of the port options are in options.cfg and prime3.cfg next to it. A log of the last run is written to
 SD:/switch/prime3/log.txt, the four before it to log_1.txt to log_4.txt.
 
-Project status
-This is the last major update for now, until a full decompilation of the game is complete and the port can be optimized
-better. Until then there will only be bug fixes and smaller patches.
-
-Saves are in SD:/switch/prime3/UserData. Back them up before updating.
+Saves are in SD:/switch/prime3/UserData. Back them up before updating; an update goes on with them.
 
 Licences: the kit's own code is GPL-3.0 (see LICENSE); the source is in the "source" folder. Third-party parts and
 their licences are listed in LICENSES. Metroid Prime is a trademark of Nintendo; this project is not affiliated

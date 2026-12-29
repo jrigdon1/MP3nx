@@ -349,13 +349,17 @@ endif()
 
 # The game this runtime is for (see include/game_build.h). Every target created below, the translated
 # shards included, gets the define: another game's translated code must not see Mario Kart's call catalog.
-set(RECOMP_GAME "mkw" CACHE STRING "Game this runtime is built for: mkw or prime3")
-set_property(CACHE RECOMP_GAME PROPERTY STRINGS mkw prime3)
-if(RECOMP_GAME STREQUAL "prime3")
+set(RECOMP_GAME "mkw" CACHE STRING "Game this runtime is built for: mkw, prime3, or a Trilogy program (mp1, mp2, mp3, fe)")
+set_property(CACHE RECOMP_GAME PROPERTY STRINGS mkw prime3 mp1 mp2 mp3 fe)
+if(RECOMP_GAME MATCHES "^(prime3|mp1|mp2|mp3|fe)$")
     add_compile_definitions(RECOMP_GAME_PRIME3)
+    if(NOT RECOMP_GAME STREQUAL "prime3")
+        add_compile_definitions(RECOMP_TRILOGY)
+        include_directories(BEFORE "${CMAKE_CURRENT_LIST_DIR}/../projects/${RECOMP_GAME}/include")
+    endif()
     # The game's own natives (they define RECOMP_GAME_NATIVE_SOURCE, see abi_bridge.h).
     file(GLOB RECOMP_GAME_NATIVE_SOURCES CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_LIST_DIR}/../projects/prime3/native/*.cpp")
+        "${CMAKE_CURRENT_LIST_DIR}/../projects/${RECOMP_GAME}/native/*.cpp")
     # Each file defines RECOMP_GAME_NATIVE_SOURCE before its first include. A unity batch or the runtime's
     # precompiled header (mkw_pch.h) would bring abi_bridge.h in first, and the natives would silently not
     # register (the boot then stops on the indirect-dispatch check).
@@ -469,3 +473,7 @@ else()
     add_custom_target(mkw_platform_paths_check DEPENDS mkw_platform)
     message(STATUS "Translated product targets disabled (MKW_BUILD_PRODUCTS=OFF)")
 endif()
+
+# The games' own arithmetic written by hand: every step rounded, in the order written.
+set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/hle/prime3_fast.cpp" PROPERTIES
+    SKIP_UNITY_BUILD_INCLUSION ON SKIP_PRECOMPILE_HEADERS ON COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")

@@ -80,7 +80,7 @@ struct DrawImmediateData {
   u32 vtxStart = 0;
   u32 currentPnMtx = 0;
   u32 fogRangeBase = 0;
-  u32 _pad = 0;
+  u32 alphaRef = 0; // `_pad` in the shader text, see AlphaRefDynamic
   std::array<u32, MaxIndexAttr> arrayStart{};
 };
 static_assert(std::has_unique_object_representations_v<DrawImmediateData>);
@@ -215,6 +215,9 @@ struct TevSwap {
   explicit operator bool() const { return !(*this == TevSwap{}); }
 };
 static_assert(std::has_unique_object_representations_v<TevSwap>);
+// Trilogy build 4: ref0 of a pipeline whose alpha threshold comes with each draw (DrawImmediateData::alphaRef). Prime 1 and 2 fade models by
+// moving the threshold, and with the number in the shader every step of a fade was a new shader (158 of them in a few minutes of play).
+constexpr u32 AlphaRefDynamic = 256;
 struct AlphaCompare {
   GXCompare comp0 = GX_ALWAYS;
   u32 ref0; // would be u8 but extended to avoid padding bytes

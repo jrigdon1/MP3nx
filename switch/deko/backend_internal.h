@@ -283,7 +283,7 @@ struct State {
   bool immediatesDirty = true;
   uint32_t immediatesGeneration = 0;
   Pipeline *boundPipeline = nullptr;
-  bool splitAlphaDirty = false;
+  bool splitAlphaDirty = false; bool blendExact = false;
   std::shared_ptr<Buffer> index;
   uint64_t indexOffset = 0;
   DkIdxFormat indexFormat = DkIdxFormat_Uint16;

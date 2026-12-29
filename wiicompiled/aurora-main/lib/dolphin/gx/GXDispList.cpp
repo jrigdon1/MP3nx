@@ -179,6 +179,37 @@ void GXCallMesh(AuroraMesh* mesh) {
   aurora::gx::fifo::publish_batch();
 }
 
+AuroraRow* AuroraRowCreate(u32 count) {
+  auto* row = new AuroraRow;
+  row->count = count;
+  row->data.resize(size_t{count} * 36);
+  return row;
+}
+float* AuroraRowData(AuroraRow* row) { return row->data.data(); }
+u32 AuroraRowCount(const AuroraRow* row) { return row->count; }
+void AuroraRowHold(AuroraRow* row) {
+  if (row != nullptr) row->references.fetch_add(1, std::memory_order_relaxed);
+}
+void AuroraRowRelease(AuroraRow* row) {
+  if (row != nullptr && row->references.fetch_sub(1, std::memory_order_acq_rel) == 1) delete row;
+}
+void GXCallRow(AuroraMesh* mesh, AuroraRow* row, u32 texCoords) {
+  if (__gx->dirtyState != 0) {
+    __GXSetDirtyState();
+  }
+  if (*reinterpret_cast<u32*>(&__gx->vNum) != 0) {
+    __GXSendFlushPrim();
+  }
+  mesh->references.fetch_add(1, std::memory_order_relaxed);
+  row->references.fetch_add(1, std::memory_order_relaxed);
+  GX_WRITE_AURORA(GX_AURORA_DRAW_ROW);
+  GX_WRITE_U64(reinterpret_cast<uintptr_t>(mesh));
+  GX_WRITE_U64(reinterpret_cast<uintptr_t>(row));
+  GX_WRITE_U32(texCoords);
+  __GXInvalidateVtxState();
+  aurora::gx::fifo::publish_batch();
+}
+
 void AuroraPublishMeshes(void) { aurora::gx::fifo::publish_batched(); }
 
 void GXCallDisplayList(const void* data, u32 nbytes) {

@@ -18,6 +18,8 @@
 #error "COS_SWITCH_NRO_DIR: the NRO's directory on the SD card (switch/cmake/Deko3D.cmake)"
 #endif
 
+extern "C" const char* prime_program_name() __attribute__((weak));  // trilogy_handover.cpp
+
 namespace swdk {
 namespace {
 
@@ -41,9 +43,46 @@ bool read_whole(const char* path, std::vector<uint8_t>* out) {
     return ok;
 }
 
+// This program's own shaders (shaders_mp1.bin, shaders_mp2.bin, shaders_mp3.bin next to the menu), on top of the shared file.
+void load_program_file(uint32_t gxConfigVersion) {
+    const char* program = prime_program_name != nullptr ? prime_program_name() : nullptr;
+    if (program == nullptr) return;
+    const uint64_t t0 = now_ns();
+    const std::string path = std::string("sdmc:" COS_SWITCH_NRO_DIR "/shaders_") + program + ".bin";
+    std::vector<uint8_t> data;
+    if (!read_whole(path.c_str(), &data)) {
+        dklog("shader cache: no %s", path.c_str());
+        return;
+    }
+    const uint64_t t1 = now_ns();
+    DkshFile file;
+    std::string error;
+    if (!read_dksh_file(data, &file, &error)) {
+        dklog("shader cache: %s: %s; ignored", path.c_str(), error.c_str());
+        return;
+    }
+    if (!dksh_file_stats(file, dksh_compiler_id(gxConfigVersion)).idMatches) {
+        dklog("shader cache: %s: stale, ignored", path.c_str());
+        return;
+    }
+    size_t kept = 0;
+    for (DkshShaderRecord& r : file.shaders) {
+        if (r.dksh.empty()) continue;
+        ShaderEntry* e = shader_entry(r.stage, r.glslHash);
+        if (e->state.load() != ShaderState::Missing) continue;
+        e->dksh = std::move(r.dksh);
+        e->state.store(ShaderState::Compiled);
+        kept++;
+    }
+    shader_cache_add_names(file);
+    dklog("shader cache: %s: %.2f MiB read in %.0f ms, %zu shaders more, ready after %.0f ms", path.c_str(),
+          double(data.size()) / 1048576.0, double(t1 - t0) / 1e6, kept, double(now_ns() - t0) / 1e6);
+}
+
 }  // namespace
 
 void shader_cache_init(uint32_t gxConfigVersion) {
+    struct After { uint32_t v; ~After() { load_program_file(v); } } after{gxConfigVersion};
     const uint64_t t0 = now_ns();
     std::vector<uint8_t> data;
     if (!read_whole(kCachePath, &data) &&

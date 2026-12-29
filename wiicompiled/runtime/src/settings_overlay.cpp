@@ -1,4 +1,9 @@
+// The folder on the card: the Trilogy's, or prime3 for the standalone Prime 3 (switch/gen_runtime.py).
+#ifndef PRIME_FOLDER
+#define PRIME_FOLDER "primetrilogy"
+#endif
 #include "port_menu.h"
+#include "stick_look.h"
 #include "settings_overlay.h"
 #include "gx_worker.h"
 #include "audio_backend.h"
@@ -1714,7 +1719,11 @@ void DrawFpsOverlay() {
     const bool unevenPacing =
         !g_vsync && !interpolationInactive && refreshRate > 0.0 && targetFps > refreshRate + 1.0;
     PerfStats::SetOverlayEnabled(g_debugOverlay);
+#if defined(RECOMP_GAME_PRIME3)
+    const bool showFps = PortMenu::Get().showFps != 0 || g_debugOverlay;
+#else
     const bool showFps = g_showFps || g_debugOverlay;
+#endif
     if (!showFps && !unevenPacing && !interpolationInactive) {
         return;
     }
@@ -1732,6 +1741,10 @@ void DrawFpsOverlay() {
                                          ImGuiWindowFlags_NoNav |
                                          ImGuiWindowFlags_NoSavedSettings;
     if (ImGui::Begin("FPS Overlay", nullptr, kFlags)) {
+#if defined(RECOMP_GAME_PRIME3)
+        ImGui::SetWindowFontScale(1.0f); // the last picture's scale is still set
+        ImGui::SetWindowFontScale(io.DisplaySize.y / 720.0f * 21.0f / ImGui::GetFontSize()); // readable on the console's own screen
+#endif
         if (showFps && presentTiming.sampleCount == 0) {
             ImGui::TextUnformatted("FPS: --");
         } else if (showFps) {
@@ -1903,13 +1916,26 @@ void DrawPortMenu() {
         {"Y / L", "Morph Ball"}, {"D-pad left (hold)", "Visor ring"}, {"D-pad right (hold)", "Hypermode"},
         {"Flick the right one up", "Ball jump"}, {"ZL, flick the left one", "Grapple Lasso: throw"},
         {"Pull the left one back", "Grapple Lasso: yank"}, {"Move the right one", "Levers: push, pull, twist"},
-        {"-", "Map and menu"}, {"+ (hold)", "Hypermode"}, {"Left stick pressed", "Hints (Wii 2)"}};
+        {"- / D-pad up", "Map and menu"}, {"+ (hold)", "Hypermode"}, {"Left stick pressed", "Hints (Wii 2)"}};
     static constexpr Line kController[] = {
         {"Left stick", "Move"}, {"Right stick", "Look; pointer in menus"}, {"A / ZR", "Fire, OK"}, {"B", "Jump, back"},
         {"ZL (hold)", "Lock on, scan"}, {"L", "Grapple Lasso; again to yank"}, {"R", "Missile"}, {"Y", "Morph Ball"},
-        {"X (hold)", "Visor ring; ball jump"}, {"+ (hold)", "Hypermode"}, {"-", "Map and menu"},
+        {"X (hold)", "Visor ring; ball jump"}, {"+ (hold)", "Hypermode"}, {"- / D-pad up", "Map and menu"},
         {"Left stick pressed", "Hints (Wii 2)"}, {"Right stick pressed", "Grapple Lasso"},
         {"D-pad", "Levers: push, pull, twist"}, {"Both sticks pressed", "HOME menu of the Wii"}};
+    // Prime 1 and 2 of the Trilogy (StickLook::g.classic): the player's own list.
+    static constexpr Line kClassic[] = {
+        {"Left stick", "Move"}, {"Right stick", "Look; pointer in menus"}, {"A / ZR", "Fire, OK; bomb in the ball"}, {"B", "Jump, back; boost in the ball"},
+        {"ZL (hold)", "Lock on, scan"}, {"R", "Missile; charged: combo"}, {"Y", "Morph Ball"}, {"X", "Ball jump (shake)"},
+        {"D-pad left (hold)", "Visors"}, {"D-pad right (hold)", "Beams"}, {"L", "Map (Wii 1)"}, {"+", "Menu (Wii 2)"},
+        {"Both sticks pressed", "HOME menu of the Wii"}, {"- and + together", "This screen"}};
+    static constexpr Line kClassicJoyCons[] = {
+        {"Left stick", "Move"}, {"Point the right one, right stick", "Aim; the view turns at the edges"}, {"X", "Pointer back to the middle"},
+        {"A", "Fire, OK; bomb in the ball"}, {"B / ZR", "Jump, back; boost in the ball"}, {"ZL (hold)", "Lock on, scan"},
+        {"R", "Missile; charged: combo"}, {"Y", "Morph Ball"}, {"X in the ball, flick the right one up", "Ball jump"},
+        {"D-pad left (hold)", "Visors"}, {"D-pad right (hold)", "Beams"}, {"L", "Map (Wii 1)"}, {"+", "Menu (Wii 2)"},
+        {"Both sticks pressed", "HOME menu of the Wii"}, {"- and + together", "This screen"}};
+    const bool classic = StickLook::g.classic;
     const ImGuiViewport* view = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(view->Pos, ImGuiCond_Always);
     ImGui::SetNextWindowSize(view->Size, ImGuiCond_Always);
@@ -1928,28 +1954,37 @@ void DrawPortMenu() {
         if (m.page == 0) {
             text(w * 0.12f, 70, 3.4f, bright, "Port options");
             const bool restart = m.options.language != m.startedLanguage;
-            const char* names[] = {"Language", "Joy-Con motion", "Joy-Con aiming speed", "Show the buttons", "Back to the game"};
+            const char* names[] = {"Language", "60 fps", "Show FPS", "Texture pack", "Joy-Con motion", "Joy-Con aiming speed", "Right stick up / down", "Show the buttons", "Back to the game"};
             const std::string aim = m.options.aim == 0 ? "Off" : std::to_string(m.options.aim) + "%";
-            const char* values[] = {kLanguages[m.options.language], m.options.motion != 0 ? "On" : "Off", aim.c_str(), "", ""};
-            const char* help[] = {restart ? "Close the game and start it again to see the new language."
+            const char* values[] = {kLanguages[m.options.language], m.options.fps60 != 0 ? "On" : "Off", m.options.showFps != 0 ? "On" : "Off", m.options.textures != 0 ? "On" : "Off", m.options.motion != 0 ? "On" : "Off", aim.c_str(), m.options.invert != 0 ? "Inverted" : "Normal", "", ""};
+            const char* help[] = {PortMenu::languageRow ? (restart ? "The games start in the new language. For this menu: close the program and start it again."
+                                                                     : "For this menu and all three games. The voices stay English.")
+                                  : restart ? "Close the game and start it again to see the new language."
                                           : "Menus, scans and messages. The voices stay English.",
+                                  "On: up to 60 pictures a second, uneven where a scene is too heavy. Off: a steady 30.",
+                                  "The number of pictures a second, in the top right corner.",
+                                  "Your own textures from switch/" PRIME_FOLDER "/textures/prime3 on the card, if there are any.",
                                   "Joy-Cons taken off: turn the right one to aim, flick and pull as on the Wii. Off: buttons only.",
                                   "How far the pointer moves when you turn the right Joy-Con. X puts it back in the middle.",
+                                  "Inverted: stick up looks down, also while locked on. Menus and Joy-Con pointing stay as they are.",
                                   "What each button does, in handheld mode and with a controller.", ""};
-            for (int i = 0; i < 5; ++i) {
+            int line = PortMenu::languageRow ? -1 : 0;
+            for (int i = 0; i < 9; ++i) {
+                if (!PortMenu::Shown(i)) continue;
+                const float y = PortMenu::firstRow == 0 ? 146.0f + 44 * i : 242.0f + 62 * line++;
                 const ImVec4& c = i == m.row ? bright : plain;
-                if (i == m.row) text(w * 0.09f, 180.0f + 62 * i, 2.4f, bright, ">");
-                text(w * 0.12f, 180.0f + 62 * i, 2.4f, c, names[i]);
-                if (values[i][0] != 0) text(w * 0.52f, 180.0f + 62 * i, 2.4f, c, (std::string("< ") + values[i] + " >").c_str());
+                if (i == m.row) text(w * 0.09f, y, 2.4f, bright, ">");
+                text(w * 0.12f, y, 2.4f, c, names[i]);
+                if (values[i][0] != 0) text(w * 0.52f, y, 2.4f, c, (std::string("< ") + values[i] + " >").c_str());
             }
-            text(w * 0.12f, 520, 1.6f, restart && m.row == 0 ? ImVec4(1.0f, 0.78f, 0.3f, 1.0f) : plain, help[m.row]);
+            text(w * 0.12f, 550, 1.6f, restart && m.row == 0 ? ImVec4(1.0f, 0.78f, 0.3f, 1.0f) : plain, help[m.row]);
             text(w * 0.12f, 620, 1.6f, dim, "Up / down: choose    Left / right: change    A: OK    B: back    The game keeps running.");
         } else {
             const int shown = m.shownLayout;
             text(w * 0.08f, 40, 2.8f, bright, shown == 0 ? "Buttons: handheld" : shown == 1 ? "Buttons: separate Joy-Cons, motion on" : "Buttons: controller");
             text(w * 0.08f, 95, 1.5f, dim, shown == m.layout ? "In use now" : shown == 1 ? "Joy-Cons taken off, with Joy-Con motion on" : shown == 2 ? "Pro Controller, or Joy-Cons with motion off" : "Joy-Cons on the console");
-            const Line* lines = shown == 0 ? kHandheld : shown == 1 ? kJoyCons : kController;
-            const int count = shown == 0 ? int(std::size(kHandheld)) : shown == 1 ? int(std::size(kJoyCons)) : int(std::size(kController));
+            const Line* lines = classic ? (shown == 1 ? kClassicJoyCons : kClassic) : shown == 0 ? kHandheld : shown == 1 ? kJoyCons : kController;
+            const int count = classic ? (shown == 1 ? int(std::size(kClassicJoyCons)) : int(std::size(kClassic))) : shown == 0 ? int(std::size(kHandheld)) : shown == 1 ? int(std::size(kJoyCons)) : int(std::size(kController));
             for (int i = 0; i < count; ++i) {
                 const float y = 140.0f + 29 * i;
                 text(w * 0.08f, y, 1.75f, bright, lines[i].button);

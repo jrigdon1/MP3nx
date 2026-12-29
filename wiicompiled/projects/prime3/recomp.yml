@@ -125,7 +125,7 @@ runtime:
   native_abi_directories: []
 
 output:
-  root: D:/mp3recomp/tmp/p3gen
+  root: D:/mptrilogy/tmp/gen_prime3
   functions: functions
   runtime_config: RuntimeConfig.h
   data_initializer: data_sections_init.cpp

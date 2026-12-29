@@ -1,3 +1,4 @@
+#include "trilogy_handover.h"
 #include "game_build.h"
 #include "system_bridge.h"
 
@@ -617,6 +618,8 @@ void SystemBridge::SeedLowMemDefaults(const Memory::Config& config) {
     if (seededCount != 0) {
         RT_LOG(RT_TAG_RUNTIME) << "Seeded " << seededCount << " low-memory default(s)" << std::endl;
     }
+
+    if (mem1Size != 0) TrilogyHandover::Install();
 
     if (patchedAny && mem2Size != 0) {
         const uint32_t patchedLo = Memory::Read32(0x80003124u);

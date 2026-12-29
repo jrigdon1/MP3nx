@@ -100,7 +100,11 @@ extern "C" uint64_t prime_switch_disc_quiet_ms() __attribute__((weak));
 namespace swdk {
 namespace {
 constexpr uint64_t kQuietMs = 3000;
-bool disc_quiet() { return !prime_switch_disc_quiet_ms || prime_switch_disc_quiet_ms() >= kQuietMs; }
+// perf.cfg shader_write_now 1: for the emulator copies that build the pack (warm_run.sh); the menu's film keeps the disc busy.
+bool disc_quiet() {
+    static const bool now = kartpad_opt && kartpad_opt("shader_write_now", 0) != 0;
+    return now || !prime_switch_disc_quiet_ms || prime_switch_disc_quiet_ms() >= kQuietMs;
+}
 
 void write_later(const std::string& path, const std::vector<uint8_t>& data, const char* mode) {
     std::lock_guard lock(g_laterMutex);

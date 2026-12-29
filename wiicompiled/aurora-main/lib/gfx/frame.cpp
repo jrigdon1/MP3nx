@@ -765,6 +765,9 @@ bool begin_frame() {
   return true;
 }
 
+#if !defined(__SWITCH__)
+void finish_pixel_count(wgpu::CommandEncoder& cmd); // encoding.cpp
+#endif
 void end_frame(EndFrameCallback callback) {
   ZoneScoped;
 
@@ -793,6 +796,9 @@ void end_frame(EndFrameCallback callback) {
     g_stagingBuffers[stagingSlot].Unmap();
     g_mappingStates[stagingSlot].store(BufferMapState::Unmapped, std::memory_order_release);
     auto encoder = std::move(packet.encoder);
+#if !defined(__SWITCH__)
+    finish_pixel_count(encoder);
+#endif
     const auto stats = packet.stats;
     auto afterSubmitCallbacks = std::move(packet.afterSubmitCallbacks);
     // Slots may be skipped, so the first one actually encoded uploads the staging data.

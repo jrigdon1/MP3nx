@@ -31,7 +31,7 @@ ProbePixels probe_pixels(const DkImageView &view, uint32_t width, uint32_t heigh
         result.alpha += p[3] != 0;
       }
     char path[192];
-    snprintf(path, sizeof path, "sdmc:/switch/prime3/Logs/deko-capture/probe-f%04llu-d%02u-%s.ppm",
+    snprintf(path, sizeof path, "sdmc:/switch/" PRIME_FOLDER "/Logs/deko-capture/probe-f%04llu-d%02u-%s.ppm",
              (unsigned long long)(R.frame + 1), draw, name);
     if (FILE *out = fopen(path, "wb")) {
       const uint32_t scale = std::max(1u, (width + 319) / 320);
@@ -52,7 +52,7 @@ ProbePixels probe_pixels(const DkImageView &view, uint32_t width, uint32_t heigh
 
 void probe_dump(const char *name, const uint8_t *data, uint64_t size, unsigned draw) {
   char path[192];
-  snprintf(path, sizeof path, "sdmc:/switch/prime3/Logs/deko-capture/probe-f%04llu-d%02u-%s.bin",
+  snprintf(path, sizeof path, "sdmc:/switch/" PRIME_FOLDER "/Logs/deko-capture/probe-f%04llu-d%02u-%s.bin",
            (unsigned long long)(R.frame + 1), draw, name);
   if (FILE *out = fopen(path, "wb")) {
     const auto written = fwrite(data, 1, size, out);

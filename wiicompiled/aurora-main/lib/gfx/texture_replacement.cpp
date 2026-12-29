@@ -42,7 +42,8 @@ namespace aurora::texture {
 namespace {
 constexpr Module Log{"aurora::texture"};
 
-constexpr uint64_t kReplacementCacheBudgetBytes = 4294967296; // 4GB
+uint64_t s_replacementCacheBudget = 4294967296; // 4GB; the port sets less (set_limits)
+uint32_t s_replacementMaxDim = 0;               // 0 no limit; larger .dds files load from the first mip that fits
 constexpr uint64_t kReplacementWildcardTextureHash = kWildcardTextureHash;
 constexpr uint64_t kReplacementWildcardTlutHash = kWildcardTlutHash;
 
@@ -141,6 +142,12 @@ uint64_t s_replacementCacheBytes = 0;
 uint64_t s_nextRegistrationId = 1;
 uint64_t s_nextSequence = 1;
 uint32_t s_sourceEntryCount = 0;
+// Size and format of every texture a replacement was ever asked for: any other needs no second fingerprint.
+absl::flat_hash_set<uint64_t> s_sourceShapes;
+uint64_t source_shape(uint32_t width, uint32_t height, uint32_t format) noexcept {
+  return uint64_t(width) << 40 | uint64_t(height) << 16 | format;
+}
+void note_source_shape(const TextureSourceKey& key) { s_sourceShapes.insert(source_shape(key.width, key.height, key.format)); }
 
 std::mutex s_jobMutex;
 std::condition_variable s_jobCv;
@@ -767,7 +774,13 @@ std::optional<gfx::dds::MipTail> load_thumbnail(const EntryLoadSnapshot& entry) 
   return gfx::dds::parse_dds_mip_tail({bytes.data(), bytes.size()}, gx::texture::ReplacementThumbnailDim);
 }
 
+#ifdef __SWITCH__
+extern "C" int kartpad_thread_apply(int, int); // to the cores the game leaves free, at the lowest priority
+#endif
 void worker_main(std::stop_token token) {
+#ifdef __SWITCH__
+  kartpad_thread_apply(0, 0);
+#endif
   std::stop_callback notifyOnStop{token, [] { s_jobCv.notify_all(); }};
   while (true) {
     LoadJob job;
@@ -798,7 +811,14 @@ void worker_main(std::stop_token token) {
         thumbnailIncludesBase = thumbnail->includesBase;
       }
     } else if (job.entry.kind == EntryKind::File) {
-      texture = load_file_replacement(job.entry);
+      if (const uint32_t limit = s_replacementMaxDim; limit != 0 && is_dds_entry(job.entry)) {
+        if (auto tail = gfx::dds::load_dds_mip_tail(job.entry.path, limit); tail.has_value()) {
+          texture = std::move(tail->texture);
+        }
+      }
+      if (!texture.has_value()) { // no limit, or no mip that fits
+        texture = load_file_replacement(job.entry);
+      }
     } else if (job.entry.kind == EntryKind::Virtual) {
       texture = load_virtual_replacement(job.entry);
     }
@@ -1034,7 +1054,7 @@ void touch_cached_replacement(decltype(s_cacheByKey)::iterator it) noexcept {
 }
 
 void evict_replacement_cache_if_needed() noexcept {
-  while (s_replacementCacheBytes > kReplacementCacheBudgetBytes && !s_replacementLru.empty()) {
+  while (s_replacementCacheBytes > s_replacementCacheBudget && !s_replacementLru.empty()) {
     const auto key = s_replacementLru.back();
     const auto cache = s_cacheByKey.find(key);
     const uint64_t id = cache == s_cacheByKey.end() ? 0 : cache->second.id;
@@ -1369,6 +1389,7 @@ ReplacementRegistration register_file_replacement(TextureSourceKey key, std::fil
       .path = std::move(path),
   });
   ++s_sourceEntryCount;
+  note_source_shape(key);
   const auto snapshot = snapshot_entry(replacementKey, entries.back());
   queue_thumbnail_load(snapshot);
   erase_cache_locked(replacementKey);
@@ -1441,7 +1462,18 @@ std::optional<TextureSourceKey> parse_replacement_filename(std::string_view file
     formatPart = parts[partCount - 2];
     remaining -= 1;
   }
-  const auto format = parse_u32(formatPart);
+  auto format = parse_u32(formatPart);
+  if (!format.has_value()) { // Dolphin's names
+    static constexpr std::pair<std::string_view, uint32_t> kNames[] = {
+        {"I4", GX_TF_I4},         {"I8", GX_TF_I8},       {"IA4", GX_TF_IA4},   {"IA8", GX_TF_IA8}, {"RGB565", GX_TF_RGB565},
+        {"RGB5A3", GX_TF_RGB5A3}, {"RGBA8", GX_TF_RGBA8}, {"CMPR", GX_TF_CMPR}, {"C4", GX_TF_C4},   {"C8", GX_TF_C8},
+        {"C14X2", GX_TF_C14X2}};
+    for (const auto& [name, value] : kNames) {
+      if (iequals_ascii(formatPart, name)) {
+        format = value;
+      }
+    }
+  }
   if (!format.has_value()) {
     return std::nullopt;
   }
@@ -1501,6 +1533,7 @@ ReplacementRegistration register_replacement(ReplacementKey key, RawTextureRepla
   });
   if (is_source_key(key)) {
     ++s_sourceEntryCount;
+    note_source_shape(std::get<TextureSourceKey>(key));
   }
   erase_cache_locked(key);
   gx::clear_static_texture_cache();
@@ -1611,6 +1644,7 @@ ReplacementRegistration register_virtual_replacement(std::string_view path, Virt
       .virtualReadState = std::make_shared<VirtualReadState>(),
   });
   ++s_sourceEntryCount;
+  note_source_shape(*parsed);
   const auto snapshot = snapshot_entry(replacementKey, entries.back());
   queue_thumbnail_load(snapshot);
   erase_cache_locked(replacementKey);
@@ -1621,6 +1655,7 @@ ReplacementRegistration register_virtual_replacement(std::string_view path, Virt
 ReplacementGroup load_replacement_directory(const std::filesystem::path& root, ReplacementOptions options) {
   ReplacementGroup group;
   if (root.empty() || !io::create_directories(root)) {
+    std::printf("[textures] no folder %s\n", root.string().c_str());
     return group;
   }
 
@@ -1845,9 +1880,15 @@ std::optional<ReplacementResult> find_source_replacement(const GXTexObj_& obj,
   return find_source_replacement_locked(obj, sourceKey);
 }
 
-bool should_build_source_key() noexcept {
+void set_limits(uint32_t maxDimension, uint64_t cacheBytes) noexcept {
   std::lock_guard lk(s_registryMutex);
-  return s_sourceEntryCount != 0 || g_config.allowTextureDumps;
+  s_replacementMaxDim = maxDimension;
+  s_replacementCacheBudget = cacheBytes;
+}
+
+bool should_build_source_key(uint32_t width, uint32_t height, uint32_t format) noexcept {
+  std::lock_guard lk(s_registryMutex);
+  return (s_sourceEntryCount != 0 && s_sourceShapes.contains(source_shape(width, height, format))) || g_config.allowTextureDumps;
 }
 
 bool has_replacement(const GXTexObj_& obj) noexcept {

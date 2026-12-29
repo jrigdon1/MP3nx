@@ -38,6 +38,7 @@ struct Open {
     uint64_t fetching = 0;       // piece being read now, valid while busy
     uint32_t fetchingSize = 0;
     bool busy = false;
+    uint32_t users = 0;          // reads under way (the game's thread, the helper of dvd.cpp): it is not closed
     uint32_t turn = 0;           // counts the times the pieces were thrown away
     uint64_t Next() const { return pieces.empty() ? nextStart : pieces.back().End(); }
     uint64_t nextStart = 0;      // where the pieces begin while there are none
@@ -51,6 +52,9 @@ uint64_t g_clock = 0, g_bytes = 0;
 uint32_t g_count = 0, g_ahead = 0, g_wrong = 0;
 std::atomic<uint64_t> g_lastReadTick{0};  // when the last read ended (armGetSystemTick)
 double g_ms = 0, g_worst = 0;
+uint32_t g_helperCount = 0; // reads that did not hold up the game (dvd.cpp, LaterRead)
+uint64_t g_helperBytes = 0;
+double g_helperMs = 0;
 constexpr size_t kMaxOpen = 12;
 
 uint32_t AheadBytes() {
@@ -100,6 +104,18 @@ extern "C" uint64_t prime_switch_disc_quiet_ms() {
     return armTicksToNs(armGetSystemTick() - last) / 1000000ull;
 }
 
+thread_local bool t_discHelper = false; // set by the helper thread of dvd.cpp
+
+// Is all of it here already, so that a read is only a copy?
+bool prime_switch_disc_ready(const std::string& path, uint64_t offset, uint32_t length) {
+    std::lock_guard lock(g_mutex);
+    const auto it = g_open.find(path);
+    if (it == g_open.end()) return false;
+    uint64_t at = offset;
+    for (const Piece& p : it->second.pieces) if (at >= p.start && at < p.End()) at = p.End();
+    return at >= offset + length;
+}
+
 // 0 = done, 1 = no file, 2 = bad offset, 3 = too short
 int prime_switch_disc_read(const std::string& path, uint64_t offset, uint32_t length, uint8_t* to) {
     const u64 start = armGetSystemTick();
@@ -109,7 +125,7 @@ int prime_switch_disc_read(const std::string& path, uint64_t offset, uint32_t le
         if (g_open.size() >= kMaxOpen) {
             auto old = g_open.end();
             for (auto o = g_open.begin(); o != g_open.end(); ++o)
-                if (!o->second.busy && (old == g_open.end() || o->second.used < old->second.used)) old = o;
+                if (!o->second.busy && o->second.users == 0 && (old == g_open.end() || o->second.used < old->second.used)) old = o;
             if (old != g_open.end()) {
                 close(old->second.fd);
                 g_open.erase(old);
@@ -121,7 +137,8 @@ int prime_switch_disc_read(const std::string& path, uint64_t offset, uint32_t le
         it->second.fd = fd;
         it->second.size = lseek(fd, 0, SEEK_END);
     }
-    Open& file = it->second; // only this thread takes files away
+    Open& file = it->second;
+    struct Using { Open& f; explicit Using(Open& o) : f(o) { ++f.users; } ~Using() { --f.users; } } inUse(file); // ends before `lock` does
     file.used = ++g_clock;
     if (file.size < 0 || offset >= static_cast<uint64_t>(file.size)) return 2;
     if (length > static_cast<uint64_t>(file.size) - offset) return 3;
@@ -182,6 +199,12 @@ int prime_switch_disc_read(const std::string& path, uint64_t offset, uint32_t le
     const double ms = armTicksToNs(now - start) / 1e6;
     if (ms > 100.0) std::printf("[disc] slow read: %.1f ms for %u KB of %s\n", ms, (length + 1023) / 1024,
                                 path.substr(path.find_last_of('/') + 1).c_str());
+    if (t_discHelper) {
+        ++g_helperCount;
+        g_helperBytes += length;
+        g_helperMs += ms;
+        return 0;
+    }
     g_ms += ms;
     g_worst = std::max(g_worst, ms);
     ++g_count;
@@ -215,6 +238,20 @@ static bool ListFolder(FsFileSystem* card, const std::string& folder, const std:
     return true;
 }
 
+// Shown once per start; the game goes on afterwards, since the other games may be fine.
+void prime_switch_short_files(const std::vector<std::string>& lines) {
+    std::string all = "These files on the SD card are missing or were not copied completely. Copy them again:\n";
+    for (size_t i = 0; i < lines.size() && i < 12; ++i) all += "\n" + lines[i];
+    if (lines.size() > 12) all += "\n... and " + std::to_string(lines.size() - 12) + " more (see log.txt)";
+    // On its own thread: the menu must start even if the message never comes back (it does not in the emulator).
+    std::thread([all] {
+    static ErrorApplicationConfig c;
+    Result rc = errorApplicationCreate(&c, "Some game files on the SD card are not complete.\nChoose Details to see which ones.", all.c_str());
+    if (R_SUCCEEDED(rc)) rc = errorApplicationShow(&c);
+    std::printf("[dvd] message shown: 0x%x\n", rc);
+    }).detach();
+}
+
 bool prime_switch_list_files(const std::string& root, std::vector<std::pair<std::string, uint64_t>>& out) {
     FsFileSystem* card = nullptr;
     char path[FS_MAX_PATH];
@@ -226,6 +263,10 @@ bool prime_switch_list_files(const std::string& root, std::vector<std::pair<std:
 
 void prime_switch_disc_report() {
     std::lock_guard lock(g_mutex);
+    if (g_helperCount != 0) {
+        std::printf("[disc] helper thread: %u reads, %llu KB, %.1f ms the game did not wait\n", g_helperCount, static_cast<unsigned long long>(g_helperBytes >> 10), g_helperMs);
+        g_helperCount = 0; g_helperBytes = 0; g_helperMs = 0;
+    }
     if (g_count == 0) return;
     std::printf("[disc] %u reads (%u ahead), %llu KB, %.1f ms in all, longest %.1f ms:", g_count, g_ahead,
                 static_cast<unsigned long long>(g_bytes >> 10), g_ms, g_worst);

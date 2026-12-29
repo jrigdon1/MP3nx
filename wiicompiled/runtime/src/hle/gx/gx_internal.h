@@ -305,6 +305,10 @@ extern GxDisplayListState g_dlRecordState;
 
 inline bool IsDisplayListActive() noexcept { return g_dlRecordState.active; }
 
+// The write-gather pipe redirected into memory (GxRedirectWritePipe). Only the game thread writes and reads this; the worker, which
+// replays earlier commands meanwhile, never looks at it, so nobody has to wait for the worker.
+extern GxDisplayListState g_pipeRedirect;
+
 // Mirrors GX__BeginDisplayList_80172e00's guest-side initialization.
 void BeginDisplayListRecording(uint32_t listAddr, uint32_t sizeBytes);
 // Flushes the shadow cursor/count back into guest memory and stops recording.

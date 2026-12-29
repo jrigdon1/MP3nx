@@ -497,7 +497,7 @@ struct DrawInfo {
   uint16_t pass = 0, index = 0;  // pass: timing.ids of its label; index: draw number in the pass
   uint32_t count = 0, instances = 0;
   uint64_t fs = 0;
-  bool blend = false, depthWrite = false;
+  bool blend = false, depthWrite = false, split = false;
 };
 struct DrawTotal {
   uint64_t ns = 0, n = 0;
@@ -619,15 +619,27 @@ bool draw_timing_enabled() {
   static const bool on = kartpad_opt && kartpad_opt("gpu_timing", 0) >= 2;
   return on;
 }
+bool draw_samples() {
+  static const bool on = std::getenv("DRAW_SAMPLES") || (kartpad_opt && kartpad_opt("draw_samples", 0));
+  return on;
+}
 void draw_mark(uint32_t mark) {
   // Primitives: a 3D wait-for-idle. A full barrier also ends a GPFIFO entry, and ~600 of them a frame,
   // outside barrier()'s ring flow control, filled the command ring (Eden hung at the first sampled frame).
   dkCmdBufBarrier(R.cmd, DkBarrier_Primitives, 0);
-  dkCmdBufReportCounter(R.cmd, DkCounter_Timestamp, drawTiming.reports.gpu + uint64_t(mark) * 16);
+  dkCmdBufReportCounter(R.cmd, draw_samples() ? DkCounter_SamplesPassed : DkCounter_Timestamp, drawTiming.reports.gpu + uint64_t(mark) * 16);
 }
 void draw_timing_read() {
   auto &d = drawTiming;
   const auto *v = reinterpret_cast<volatile const uint64_t *>(d.reports.cpu);
+  if (draw_samples()) { // with perf.cfg gpu_timing 2: pixels drawn (in screens of 1280x720) instead of times
+    double all = 0, twice = 0; std::vector<std::pair<double, size_t>> o;
+    for (size_t i = 0; i < d.info.size(); ++i) { const double n = double(int64_t(v[(2*i+1)*2] - v[(2*i)*2])) / (1280.0*720); all += n; if (d.info[i].split) twice += n; o.push_back({n, i}); }
+    std::sort(o.rbegin(), o.rend());
+    std::string t;
+    for (size_t k = 0; k < o.size() && k < 7; ++k) { char b[120]; const auto &q = d.info[o[k].second]; std::snprintf(b, sizeof b, " | %s #%u n%u %.1f%s fs %llx", timing.names[q.pass].c_str(), unsigned(q.index), q.count, o[k].first, q.split ? " TWICE" : "", (unsigned long long)q.fs); t += b; }
+    dklog("samples frame %llu: %zu draws, %.1f screens, %.1f of them drawn twice%s", (unsigned long long)R.frame, d.info.size(), all, twice, t.c_str());
+  }
   for (size_t i = 0; i < d.info.size(); ++i) {
     const uint64_t a = dkTimestampToNs(v[(2 * i) * 2 + 1]), b = dkTimestampToNs(v[(2 * i + 1) * 2 + 1]);
     if (b < a)
@@ -801,6 +813,30 @@ void bind_stage(Stage &s, DkStage stage) {
       fatal("Missing buffer binding %u:%u", slot.group, slot.binding);
   }
 }
+// deko3d 0.5.0 writes the colour's destination factor where the alpha's belongs (the last of the 7 words of
+// dkCmdBufBindBlendStates). The word is corrected right after the call; the command buffer's write position is its
+// member at 112 (read from the library's code). True when the word is right, so that no second draw is needed for the
+// alpha; anything unexpected in the buffer leaves the old way in place. Env BLEND_TWICE=1 or perf.cfg blend_twice 1: the old way, to compare.
+bool bind_blend(const DkBlendState &blend) {
+  dkCmdBufBindBlendStates(R.cmd, 0, &blend, 1);
+  static const bool off = std::getenv("BLEND_TWICE") || (kartpad_opt && kartpad_opt("blend_twice", 0));
+  if (blend.dstColorBlendFactor == blend.dstAlphaBlendFactor) return true;
+  if (off) return false;
+  uint32_t *end;
+  std::memcpy(&end, reinterpret_cast<const char *>(R.cmd) + 112, sizeof end);
+  const auto word = [](uint32_t f) { return f > 31 ? (f & 31) | 0xC000u : f & 31; };
+  const uint32_t srcC = word(blend.srcColorBlendFactor), dstC = word(blend.dstColorBlendFactor), srcA = word(blend.srcAlphaBlendFactor);
+  static bool told = false;
+  if (!end || (end[-7] >> 16) != 0x2006 || end[-5] != srcC || end[-4] != dstC || end[-2] != srcA || end[-1] != dstC) {
+    if (!told) dklog("blend: unexpected command words, alpha is drawn separately");
+    told = true;
+    return false;
+  }
+  end[-1] = word(blend.dstAlphaBlendFactor);
+  if (!told) dklog("blend: separate alpha factors in one draw");
+  told = true;
+  return true;
+}
 bool bind_pipeline() {
   auto p = state.pipeline;
   if (!p)
@@ -823,7 +859,7 @@ bool bind_pipeline() {
     auto blend = p->blend;
     if ((p->write.masks & 15) == DkColorMask_A)
       blend.dstColorBlendFactor = blend.dstAlphaBlendFactor;
-    dkCmdBufBindBlendStates(R.cmd, 0, &blend, 1);
+    state.blendExact = bind_blend(blend);
     dkCmdBufSetDepthBias(R.cmd, p->bias[0], p->bias[1], p->bias[2]);
     dkCmdBufBindVtxAttribState(R.cmd, p->attributes.empty() ? nullptr : p->attributes.data(),
                                p->attributes.size());
@@ -840,7 +876,7 @@ bool bind_pipeline() {
     auto blend = p->blend;
     if ((p->write.masks & 15) == DkColorMask_A)
       blend.dstColorBlendFactor = blend.dstAlphaBlendFactor;
-    dkCmdBufBindBlendStates(R.cmd, 0, &blend, 1);
+    state.blendExact = bind_blend(blend);
     state.splitAlphaDirty = false;
   }
   if (state.boundBindingGeneration != state.bindings.generation) {
@@ -919,8 +955,8 @@ void draw(bool indexed, uint32_t count, uint32_t instances, uint32_t first, int3
       dkCmdBufDraw(R.cmd, p->topology, count, instances, first, firstInstance);
   };
   // deko3d 0.5.0 uses dstColorBlendFactor for destination alpha. Preserve both
-  // equations by writing RGB first and alpha second when their factors differ.
-  if ((p->color.blendEnableMask & 1) &&
+  // equations by writing RGB first and alpha second when their factors differ, unless bind_blend corrected it.
+  if (!state.blendExact && (p->color.blendEnableMask & 1) &&
       p->blend.dstColorBlendFactor != p->blend.dstAlphaBlendFactor && (p->write.masks & 15) == 15) {
     auto cw = p->write;
     dkColorWriteStateSetMask(&cw, 0, DkColorMask_RGB);
@@ -945,7 +981,7 @@ void draw(bool indexed, uint32_t count, uint32_t instances, uint32_t first, int3
     draw_mark(uint32_t(drawTiming.info.size() * 2 + 1));
     drawTiming.info.push_back({pass_id(state.passLabel), uint16_t(std::min<uint64_t>(state.draws - 1, 0xFFFF)), count,
                                instances, p->fs.shader ? p->fs.shader->glslHash : 0,
-                               (p->color.blendEnableMask & 1) != 0, bool(p->depth.depthWriteEnable)});
+                               (p->color.blendEnableMask & 1) != 0, bool(p->depth.depthWriteEnable), bool(state.splitAlphaDirty)});
   }
 #ifdef COS_DK_DEBUG_LIB
   probe_after_draw();
@@ -1063,7 +1099,7 @@ bool readable_copy(Tex *st, const DkImageView &sv, uint32_t x, uint32_t y, uint3
     image_tile_size_fix(m, sh);
     DkImageLayout layout;
     dkImageLayoutInitialize(&layout, &m);
-    s.mem = image_alloc(uint32_t(dkImageLayoutGetSize(&layout)), dkImageLayoutGetAlignment(&layout));
+    s.mem = image_alloc(uint32_t(dkImageLayoutGetSize(&layout)), dkImageLayoutGetAlignment(&layout), true);
     if (!s.mem.block)
       return false;
     dkImageInitialize(&s.image, &layout, s.mem.block, s.mem.offset);

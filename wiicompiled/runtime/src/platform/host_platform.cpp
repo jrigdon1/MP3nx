@@ -1,3 +1,7 @@
+// The folder on the card: the Trilogy's, or prime3 for the standalone Prime 3 (switch/gen_runtime.py).
+#ifndef PRIME_FOLDER
+#define PRIME_FOLDER "primetrilogy"
+#endif
 #include "platform/host_platform.h"
 
 #include <cstdlib>
@@ -60,7 +64,7 @@ std::optional<std::filesystem::path> ExecutableDirectory() noexcept {
         buffer.resize(buffer.size() * 2);
     }
 #elif defined(__SWITCH__)
-    return std::filesystem::path("/switch/prime3"); // on the SD card; "sdmc:/..." would not count as absolute
+    return std::filesystem::path("/switch/" PRIME_FOLDER); // on the SD card; "sdmc:/..." would not count as absolute
 #else
     return std::nullopt;
 #endif

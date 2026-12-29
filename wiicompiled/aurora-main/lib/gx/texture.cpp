@@ -908,7 +908,7 @@ gfx::TextureHandle resolve_static_texture(const GXTexObj_& obj) {
   uint64_t replacementId = 0;
   std::optional<TextureKeys> keys;
   if (!use_replacement(gfx::texture_replacement::find_pointer_replacement(obj), handle, replacementId)) {
-    const bool buildSourceKey = gfx::texture_replacement::should_build_source_key() || BuildSourceKeyForDebug;
+    const bool buildSourceKey = gfx::texture_replacement::should_build_source_key(obj.width(), obj.height(), obj.format()) || BuildSourceKeyForDebug;
     keys = hash_texture_source(obj, nullptr, buildSourceKey, probe);
     if (keys->sourceKey.has_value()) {
       use_replacement(gfx::texture_replacement::find_source_replacement(obj, *keys->sourceKey), handle, replacementId);
@@ -970,7 +970,7 @@ gfx::TextureHandle resolve_static_palette_texture(const GXTexObj_& obj, const GX
   uint64_t replacementId = 0;
   std::optional<TextureKeys> keys;
   if (!use_replacement(gfx::texture_replacement::find_pointer_replacement(obj), handle, replacementId)) {
-    keys = hash_texture_source(obj, &tlut, gfx::texture_replacement::should_build_source_key(), probe);
+    keys = hash_texture_source(obj, &tlut, gfx::texture_replacement::should_build_source_key(obj.width(), obj.height(), obj.format()), probe);
     if (keys->sourceKey.has_value()) {
       use_replacement(gfx::texture_replacement::find_source_replacement(obj, *keys->sourceKey), handle, replacementId);
     }
@@ -1010,7 +1010,10 @@ gfx::TextureHandle resolve_static_palette_texture(const GXTexObj_& obj, const GX
   return handle;
 }
 
+void (*g_frameHook)() = nullptr; // the port's own registrations, on the thread that uses them
+
 void end_frame() noexcept {
+  if (g_frameHook != nullptr) g_frameHook();
   const auto streamingStats = gfx::texture_replacement::process_streaming();
   s_stats.pendingLoads = streamingStats.pendingLoads;
   s_stats.publishes = streamingStats.publishes;

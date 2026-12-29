@@ -556,8 +556,8 @@ AlphaCompareExpr alpha_compare_xnor(const AlphaCompareExpr& lhs, const AlphaComp
   return {fmt::format("({} == {})", lhs.expr, rhs.expr), -1};
 }
 
-AlphaCompareExpr alpha_compare(GXCompare comp, u8 ref) {
-  const auto iref = static_cast<u32>(ref);
+AlphaCompareExpr alpha_compare(GXCompare comp, u32 ref) {
+  const auto iref = ref == AlphaRefDynamic ? std::string("imm._pad") : fmt::format("{}u", ref);
 
   switch (comp) {
   default:
@@ -569,29 +569,29 @@ AlphaCompareExpr alpha_compare(GXCompare comp, u8 ref) {
       return alpha_compare_const(false);
     }
 
-    return {fmt::format("(alphaCompare < {}u)", iref), -1};
+    return {fmt::format("(alphaCompare < {})", iref), -1};
   case GX_LEQUAL:
     if (ref == 255) {
       return alpha_compare_const(true);
     }
 
-    return {fmt::format("(alphaCompare <= {}u)", iref), -1};
+    return {fmt::format("(alphaCompare <= {})", iref), -1};
   case GX_EQUAL:
-    return {fmt::format("(alphaCompare == {}u)", iref), -1};
+    return {fmt::format("(alphaCompare == {})", iref), -1};
   case GX_NEQUAL:
-    return {fmt::format("(alphaCompare != {}u)", iref), -1};
+    return {fmt::format("(alphaCompare != {})", iref), -1};
   case GX_GEQUAL:
     if (ref == 0) {
       return alpha_compare_const(true);
     }
 
-    return {fmt::format("(alphaCompare >= {}u)", iref), -1};
+    return {fmt::format("(alphaCompare >= {})", iref), -1};
   case GX_GREATER:
     if (ref == 255) {
       return alpha_compare_const(false);
     }
 
-    return {fmt::format("(alphaCompare > {}u)", iref), -1};
+    return {fmt::format("(alphaCompare > {})", iref), -1};
   case GX_ALWAYS:
     return alpha_compare_const(true);
   }

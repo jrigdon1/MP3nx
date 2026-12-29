@@ -4,7 +4,7 @@
 #include <string>
 
 #ifndef COS_SWITCH_DATA_DIR
-#define COS_SWITCH_DATA_DIR "sdmc:/switch/prime3"
+#define COS_SWITCH_DATA_DIR "sdmc:/switch/primetrilogy"
 #endif
 
 extern "C" int kartpad_opt(const char* key, int fallback) __attribute__((weak));

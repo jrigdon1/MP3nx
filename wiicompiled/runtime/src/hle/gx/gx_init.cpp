@@ -1,5 +1,12 @@
 // gx_init.cpp - GX Initialization and FIFO Management
 #include "gx_internal.h"
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
 #include "gx_vtx_shadow.h"
 #include "runtime_log.h"
 
@@ -246,6 +253,56 @@ extern "C" uint32_t GX__EndDisplayList_80172eb4() {
     }
 }
 PPC_NATIVE_OVERRIDE(80172EB4, GX__EndDisplayList_80172eb4, uint32_t, (), ());
+
+// ============================================================================
+// Write-gather pipe redirected into memory (GXRedirectWriteGatherPipe / GXRestoreWriteGatherPipe)
+// ============================================================================
+// Between the two calls everything written to 0xCC008000 is data for a buffer, not commands: Metroid Prime 1's skinning
+// (0x8035C200) writes a character's vertices this way. The list recorder does just that. The length is not known until the
+// restore, so the end of the region is the limit, and only what was written is reported as changed.
+// The console pads to 32 bytes to push the last ones out of the pipe; here they are in memory already.
+// The buffers are the game's own ring (0x8035C5A8), used again only once the draw-sync token after their draws has come back, and that comes
+// after Aurora has read them (P3_GXSetDrawSync). So the game thread writes at once, while the worker is still busy with earlier models. Until
+// build 3 the worker was waited for here: some 25 times and 10-16 ms per picture on the console.
+GxDisplayListState g_pipeRedirect{};
+
+uint32_t GxRedirectWritePipe(uint32_t buffer) {
+    const uint32_t end = (buffer & 0x1FFFFFFFu) >= 0x10000000u ? (buffer & 0xF0000000u) + 0x04000000u : (buffer & 0xF0000000u) + 0x01800000u;
+    g_pipeRedirect = {.base = buffer, .size = end > buffer ? end - buffer : 0u, .writePtr = buffer, .count = 0, .active = true};
+    return 0xCC008000u;
+}
+
+// Test aid: PRIME_SKIN_DUMP="folder t1 t2 ...": MEM1 after skinning a model.
+static void DumpSkinned(uint32_t base, uint32_t count) {
+    static const std::vector<std::string> args = [] {
+        std::vector<std::string> v;
+        if (const char* text = std::getenv("PRIME_SKIN_DUMP")) { std::istringstream in(text); for (std::string w; in >> w;) v.push_back(w); }
+        return v;
+    }();
+    if (args.size() < 2) return;
+    static const auto start = std::chrono::steady_clock::now();
+    // Every different model once in the ten seconds after each time (0x805C2BF8: Prime 1's bone list of the model in hand).
+    static std::set<uint32_t> seen;
+    static size_t now = 0;
+    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    size_t next = 0;
+    for (size_t i = 1; i < args.size(); ++i) if (t >= std::atof(args[i].c_str()) && t < std::atof(args[i].c_str()) + 10.0) next = i;
+    if (next == 0) return;
+    if (next != now) { now = next; seen.clear(); }
+    if (seen.size() >= 24 || !seen.insert(Memory::Read32(0x805C2BF8u)).second) return;
+    char name[300];
+    std::snprintf(name, sizeof name, "%s/%s_%02d_%08X_%X.mem1", args[0].c_str(), args[next].c_str(), static_cast<int>(seen.size()), base, count);
+    if (FILE* f = std::fopen(name, "wb")) { std::fwrite(Memory::GetPointer(0x80000000u, 0x01800000u), 1, 0x01800000u, f); std::fclose(f); }
+}
+
+void GxRestoreWritePipe() {
+    const GxDisplayListState written = g_pipeRedirect;
+    g_pipeRedirect.active = false;
+    DumpSkinned(written.base, written.count);
+    if (written.count != 0) GxGuestWrite::NotifyWrite(written.base, written.count);
+    // Aurora keeps an uploaded array while address and size stay the same; in order with the draws, so on the worker.
+    GxWorker::Run([] { GXInvalidateVtxCache(); });
+}
 
 // ============================================================================
 // Flush

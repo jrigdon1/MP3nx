@@ -309,6 +309,10 @@ public:
 
   // Room the caller fills itself; holds stale bytes until then.
   void append_uninitialized(size_t size) {
+    if (m_data != nullptr && size <= m_capacity - m_length) {
+      m_length += size;
+      return;
+    }
     resize(m_length + size, false);
     m_length += size;
   }

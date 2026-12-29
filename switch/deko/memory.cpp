@@ -79,8 +79,8 @@ std::vector<ImageAlloc> g_deferredImages;
 std::vector<DkMemBlock> g_deferredBlocks;
 
 // deko3d's CmdBuf::clear puts its used control chunks (1 KiB each) back on the free list, but links only the newest one: the
-// others of the frame are lost, one per frame or more (about 4 MiB a minute at 60 pictures a second; found 2026-12-26).
-// This joins the two lists first; clear then finds no used chunk. Offsets of the release library:
+// others of the frame are lost, one per frame or more (about 4 MiB a minute at 60 pictures a second; found 2026-12-26 in
+// D:/mp1native, NOTES.md). This joins the two lists first; clear then finds no used chunk. Offsets of the release library:
 // used list 0x20, free list 0x28; a chunk starts with the pointer to the next.
 void clear_cmdbuf(DkCmdBuf cmd) {
     void**& used = *reinterpret_cast<void***>(reinterpret_cast<char*>(cmd) + 0x20);
@@ -129,11 +129,12 @@ struct Chunk {
     DkMemBlock block;
     uint32_t size;
     std::vector<std::pair<uint32_t, uint32_t>> free;  // offset, size; sorted by offset
+    bool targets = false;  // holds images the GPU draws into, never textures (dk.h image_alloc)
 };
 std::mutex g_heapMutex;
 std::vector<Chunk> g_chunks;
 
-void add_chunk(uint32_t size) {
+void add_chunk(uint32_t size, bool targets = false) {
     // ImageAlloc retains the chunk index until its GPU retirement fence.
     // Reuse holes; never erase/move entries while any allocation can refer to
     // them. A hole is created only after every range is fence-retired.
@@ -141,7 +142,7 @@ void add_chunk(uint32_t size) {
     while (index < g_chunks.size() && g_chunks[index].block) ++index;
     char what[64];
     snprintf(what, sizeof what, "image heap chunk %zu", index);
-    Chunk chunk{make_block(size, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, what), size, {{0, size}}};
+    Chunk chunk{make_block(size, DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, what), size, {{0, size}}, targets};
     if (index == g_chunks.size()) g_chunks.push_back(std::move(chunk));
     else g_chunks[index] = std::move(chunk);
     ++g_stats.imageChunks;
@@ -423,13 +424,14 @@ void image_tile_size_fix(DkImageLayoutMaker& m, uint32_t rows) {
     m.tileSize = DkTileSize(shrunk);
 }
 
-ImageAlloc image_alloc(uint32_t size, uint32_t alignment) {
+ImageAlloc image_alloc(uint32_t size, uint32_t alignment, bool target) {
     size = align_up(size, 256);
     alignment = std::max<uint32_t>(alignment, 256);
     std::lock_guard<std::mutex> lock(g_heapMutex);
     for (int pass = 0; pass < 2; pass++) {
         for (size_t ci = 0; ci < g_chunks.size(); ci++) {
             Chunk& c = g_chunks[ci];
+            if (c.targets != target) continue;
             for (size_t i = 0; i < c.free.size(); i++) {
                 auto [off, len] = c.free[i];
                 const uint32_t at = align_up(off, alignment);
@@ -441,7 +443,7 @@ ImageAlloc image_alloc(uint32_t size, uint32_t alignment) {
                 return {c.block, at, size, int(ci)};
             }
         }
-        add_chunk(std::max(kImageChunkSize, align_up(size + alignment, DK_MEMBLOCK_ALIGNMENT)));
+        add_chunk(std::max(kImageChunkSize, align_up(size + alignment, DK_MEMBLOCK_ALIGNMENT)), target);
     }
     fatal("image heap: cannot place %u bytes", size);
 }

@@ -1,7 +1,11 @@
-// stdout and stderr go to sd:/switch/prime3/log.txt through a device of our own (freopen + dup2 on the console's stream
+// stdout and stderr go to sd:/switch/primetrilogy/log.txt through a device of our own (freopen + dup2 on the console's stream
 // failed without a message). Until LogGoAsync() every write reaches the card before it returns, so a crash while
 // starting loses nothing; after that a memory buffer takes them and LogFlush() (status thread) writes them out, so
 // a slow card cannot hold up the game. A crash writes the buffer and the registers first.
+// The folder on the card: the Trilogy's, or prime3 for the standalone Prime 3 (switch/gen_runtime.py).
+#ifndef PRIME_FOLDER
+#define PRIME_FOLDER "primetrilogy"
+#endif
 #include "log_switch.h"
 
 #include <switch.h>
@@ -50,6 +54,28 @@ const devoptab_t g_device = [] {
 }();
 } // namespace
 
+// start.txt: one line for each step between two programs, from before log.txt is open to after it is closed. Console log 53 ended
+// with "back to the loader" and Prime 1 never made a log, so nothing told where it died. A crash in that stretch goes there too.
+static constexpr const char* kStartFile = "sdmc:/switch/" PRIME_FOLDER "/start.txt";
+static int OpenStart(int how) { return open(kStartFile, O_WRONLY | O_CREAT | how, 0666); }
+void LogStart(const char* text, bool fresh) {
+    const int fd = OpenStart(fresh ? O_TRUNC : O_APPEND);
+    if (fd < 0) return;
+    char line[256];
+    const int n = std::snprintf(line, sizeof line, "%s %lu: %s\n", PRIME_PROGRAM, armTicksToNs(armGetSystemTick()) / 1'000'000, text);
+    write(fd, line, n < static_cast<int>(sizeof line) ? n : sizeof line - 1);
+    fsync(fd);
+    close(fd);
+}
+static void WriteCrash(const char* text, size_t n) {
+    const bool logged = g_fd >= 0;
+    const int fd = logged ? g_fd : OpenStart(O_APPEND);
+    if (fd < 0) return;
+    write(fd, text, n);
+    fsync(fd);
+    if (!logged) close(fd);
+}
+
 bool LogOpen(const char* path) {
     g_fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (g_fd < 0) return false;
@@ -60,6 +86,8 @@ bool LogOpen(const char* path) {
     return true;
 }
 void LogGoAsync() { mutexLock(&g_lock); g_async = true; mutexUnlock(&g_lock); }
+void LogClose() { if (g_fd >= 0) close(g_fd); g_fd = -1; }
+void LogUnlockAfterThreads() { g_lock = 0; }
 void LogFlush() {
     if (g_fd < 0) return;
     mutexLock(&g_lock);
@@ -70,9 +98,8 @@ void LogFlush() {
 extern "C" {
 // Without the lock: whoever holds it may be the caller.
 void prime_log_raw(const char* text, size_t length) {
-    if (g_used) FlushLocked();
-    write(g_fd, text, length);
-    fsync(g_fd);
+    if (g_used && g_fd >= 0) FlushLocked();
+    WriteCrash(text, length);
 }
 extern char _start[];
 alignas(16) u8 __nx_exception_stack[0x8000];
@@ -97,9 +124,8 @@ void __libnx_exception_handler(ThreadExceptionDump* ctx) {
     }
     text[n++] = '\n';
     // Without the lock: its holder may be the thread that crashed.
-    if (g_used) FlushLocked();
-    write(g_fd, text, n);
-    fsync(g_fd);
+    if (g_used && g_fd >= 0) FlushLocked();
+    WriteCrash(text, n);
 }
 }
 

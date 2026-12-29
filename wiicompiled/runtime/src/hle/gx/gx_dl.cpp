@@ -5,6 +5,9 @@
 #include "gx_dl_cache.h"
 #include "isa/big_endian.h"
 
+#include "runtime_log.h"
+#include <chrono>
+#include <string>
 #include <dolphin/gx/GXAurora.h>
 
 #include <cstdio>
@@ -527,6 +530,7 @@ struct DlScanCacheRecord {
     struct ArrayNeed { uint8_t attr; uint32_t last; uint32_t elemSize; };
     mutable std::array<ArrayNeed, 12> arrayNeeds{};
     mutable int8_t arrayNeedCount = -1;
+    mutable int8_t quick = -1; // nothing but drawing, no matrices picked by the list: see QuickRecord
 };
 
 using DlScanCacheState = GxDisplayListScanCache::BoundedCache<DlScanCacheRecord>;
@@ -1479,6 +1483,17 @@ static void CallDisplayList(uint32_t listAddr, uint32_t nbytes, bool trackShadow
             scanOk = ScanDisplayListMaxIndices(list, nbytes, maxIdx, sawIdx, maxXfIdx, maxXfBytes, sawXfIdx,
                                                &dlVtxFmt, &dlVtxFmtMixed, &dlHasNestedDl,
                                                &dlHasArrayStateWrites, &dlHasCpWrites, &cpWrites);
+            if (!scanOk) { // a list this side cannot read: say which, a few times
+                static int lines = 0;
+                if (lines++ < 12) {
+                    std::string text;
+                    char part[32];
+                    for (int a = 0; a < 26; ++a) if (g_hleGxState.vtxDesc[a]) { std::snprintf(part, sizeof part, " %d:%d", a, (int)g_hleGxState.vtxDesc[a]); text += part; }
+                    text += " |";
+                    for (uint32_t i = 0; i < std::min(nbytes, 96u); ++i) { std::snprintf(part, sizeof part, " %02x", list[i]); text += part; }
+                    RT_LOGF(RT_TAG_GX, "display list 0x%08X (%u bytes) not understood; vertex layout%s\n", listAddr, nbytes, text.c_str());
+                }
+            }
             needsFlatten = dlHasNestedDl || dlHasArrayStateWrites || dlHasCpWrites;
             bool flattenVerbatim = true;
             auto& flattened = FlattenDisplayListScratch();
@@ -1586,8 +1601,151 @@ static void CallDisplayList(uint32_t listAddr, uint32_t nbytes, bool trackShadow
     } catch (...) {}
 }
 
+#if !defined(__SWITCH__)
+bool g_gxDrop = false;
+void (*g_gxTrace)(uint32_t kind, uint32_t a, uint32_t b) = nullptr; // PC test of native drawing code: the calls it and the game make
+#endif
+// A row of copies of one model (prime3_fast.cpp): while g_gxRow is set, the game's thread draws the model once and every
+// list it calls is drawn for the whole row. texCoords: which texture coordinates use the copies' own texture matrix, slot: the matrix they
+// name (30, 33, ...), for the copies drawn one by one while the list is not known as a mesh yet.
+AuroraRow* g_gxRow = nullptr;
+uint32_t g_gxRowCoords = 0, g_gxRowSlots[8] = {};
+static const DlScanCacheRecord* QuickRecord(uint32_t listAddr, uint32_t nbytes, uint64_t layoutHash);
+static void CallRow(uint32_t listAddr, uint32_t nbytes, AuroraRow* row, uint32_t texCoords, const std::array<uint32_t, 8>& slots) {
+    if (ReadyMeshes()) {
+        if (const auto* record = QuickRecord(listAddr, nbytes, HashScanLayoutState())) {
+            ApplyAuroraVtxDesc();
+            ApplyAuroraVtxAttrFmtForDisplayList(record->result.dlVtxFmt, record->result.dlVtxFmtMixed);
+            if (ArraysAlreadyApplied(*record) || ApplyAuroraArraysForDisplayList(record->result.maxIdx, record->result.sawIdx, record->result.dlVtxFmt, record->result.dlVtxFmtMixed)) {
+                GXMarkFrameWork();
+                GXCallRow(record->mesh.get(), row, texCoords);
+                SyncAppliedVtxStateFromHleReal();
+                return;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < AuroraRowCount(row); ++i) {
+        float* m = AuroraRowData(row) + 36 * i;
+        GXLoadPosMtxImm(m, GX_PNMTX0);
+        GXLoadNrmMtxImm(m + 12, GX_PNMTX0);
+        for (uint32_t c = 0; c < 8; ++c) if (texCoords >> c & 1) GXLoadTexMtxImm(m + 24, slots[c], GX_MTX3x4);
+        CallDisplayList(listAddr, nbytes, false);
+    }
+}
 extern "C" void GX__CallDisplayList_80172f64(uint32_t listAddr, uint32_t nbytes) {
+    if (g_gxRow != nullptr && !GxWorker::OnWorker()) {
+        AuroraRow* const row = g_gxRow;
+        std::array<uint32_t, 8> slots;
+        std::copy_n(g_gxRowSlots, 8, slots.begin());
+        if (GxVtxShadow::OnGameThread() && GxVtxShadow::g_tracker.Valid() && listAddr != 0 && nbytes != 0) GxVtxShadow::g_tracker.CallGuestDisplayList(listAddr, nbytes);
+        // The row outlives the message: the caller lets go of its own reference after the last list.
+        struct Hold {
+            AuroraRow* row;
+            explicit Hold(AuroraRow* r) : row(r) { AuroraRowHold(r); }
+            Hold(const Hold& o) : row(o.row) { AuroraRowHold(row); }
+            Hold(Hold&& o) noexcept : row(o.row) { o.row = nullptr; }
+            Hold& operator=(const Hold&) = delete;
+            ~Hold() { AuroraRowRelease(row); }
+        };
+        EnsureAuroraFrameActive();
+        GxWorker::Run([hold = Hold(row), listAddr, nbytes, coords = g_gxRowCoords, slots] { CallRow(listAddr, nbytes, hold.row, coords, slots); });
+        return;
+    }
+#if !defined(__SWITCH__)
+    if (g_gxTrace) { g_gxTrace(1, listAddr, nbytes); if (g_gxDrop && !GxWorker::detail::t_onWorker) return; }
+#endif
     CallDisplayList(listAddr, nbytes, true);
+}
+
+// A list of a bundle that is already known as a ready-made mesh: its record, or null for the long way.
+static const DlScanCacheRecord* QuickRecord(uint32_t listAddr, uint32_t nbytes, uint64_t layoutHash) {
+    if (nbytes == 0 || listAddr == 0) return nullptr;
+    const auto* guestList = static_cast<const uint8_t*>(GuestToHostPtr(listAddr, nbytes));
+    if (!guestList) return nullptr;
+    GxDisplayListScanCache::DisplayListBytes bytes{guestList, nbytes};
+    if (!bytes.CanCache()) return nullptr;
+    const auto* record = GxDisplayListScanCache::Probe(DlScanCache(), bytes, listAddr, nbytes, layoutHash, GxGuestWrite::GenerationForRange(listAddr, nbytes));
+    if (!record || !record->mesh) return nullptr;
+    if (record->quick < 0) {
+        const auto& r = record->result;
+        record->quick = record->mayContainDraw && r.scanOk && !r.needsFlatten && !r.dlHasCpWrites && record->cpWrites.empty() &&
+                        std::none_of(r.sawXfIdx.begin(), r.sawXfIdx.end(), [](bool saw) { return saw; });
+    }
+    return record->quick ? record : nullptr;
+}
+static bool DrawQuick(const DlScanCacheRecord& record) { // what CallDisplayList does with such a list
+    ApplyAuroraVtxDesc();
+    ApplyAuroraVtxAttrFmtForDisplayList(record.result.dlVtxFmt, record.result.dlVtxFmtMixed);
+    if (!ArraysAlreadyApplied(record)) return false;
+    GXMarkFrameWork();
+    GXCallMesh(record.mesh.get());
+    SyncAppliedVtxStateFromHleReal();
+    return true;
+}
+static void CallBundle(const uint32_t* at, uint32_t count) {
+    constexpr uint32_t kMost = 16;
+    bool quick = ReadyMeshes() && count <= kMost;
+#if !defined(__SWITCH__)
+    static const bool timed = std::getenv("PRIME_BUNDLES") != nullptr; // both ways by turns, with their times
+    static uint32_t turn = 0; static double times[2]; static uint64_t lists[2], left = 0;
+    const int which = timed ? (++turn >> 6) & 1 : 0;
+    if (which) quick = false;
+    const auto t = std::chrono::steady_clock::now();
+#endif
+    uint32_t i = 0;
+    while (quick && i < count) {
+        const DlScanCacheRecord* records[kMost];
+        const uint64_t hash = HashScanLayoutState();
+        for (uint32_t k = i; k < count; ++k) {
+            records[k] = QuickRecord(at[2 * k], at[2 * k + 1], hash);
+            if (records[k]) __builtin_prefetch(records[k]->mesh.get());
+        }
+        while (i < count && records[i] && DrawQuick(*records[i])) ++i;
+        if (i < count) { // this one the long way, which may drop or change records: look the rest up again
+            CallDisplayList(at[2 * i], at[2 * i + 1], false);
+            ++i;
+#if !defined(__SWITCH__)
+            ++left;
+#endif
+        }
+    }
+    for (; i < count; ++i) CallDisplayList(at[2 * i], at[2 * i + 1], false);
+#if !defined(__SWITCH__)
+    if (timed) {
+        times[which] += std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - t).count(); lists[which] += count;
+        if (turn % 65536 == 0) std::fprintf(stderr, "[fast] bundles: %.0f ns a list, the long way %.0f ns; %llu lists, %llu of them the long way after all\n", times[0] / lists[0], times[1] / lists[1],
+                                            static_cast<unsigned long long>(lists[0]), static_cast<unsigned long long>(left));
+    }
+#endif
+}
+// Several lists in a row (address, bytes) as one message for the worker: native drawing code (prime3_fast.cpp).
+void GxCallDisplayLists(const uint32_t* lists, uint32_t count) {
+#if !defined(__SWITCH__)
+    if (g_gxTrace) for (uint32_t i = 0; i < count; ++i) g_gxTrace(1, lists[2 * i], lists[2 * i + 1]);
+#endif
+    if (count == 0) return;
+    if (!GxWorker::ShouldDefer()) {
+        for (uint32_t i = 0; i < count; ++i) CallDisplayList(lists[2 * i], lists[2 * i + 1], true);
+        return;
+    }
+    EnsureAuroraFrameActive();
+    if (GxVtxShadow::OnGameThread() && GxVtxShadow::g_tracker.Valid()) {
+        for (uint32_t i = 0; i < count; ++i)
+            if (lists[2 * i] != 0 && lists[2 * i + 1] != 0) GxVtxShadow::g_tracker.CallGuestDisplayList(lists[2 * i], lists[2 * i + 1]);
+    }
+    const auto send = [&]<uint32_t N>(std::integral_constant<uint32_t, N>) {
+        struct Lists {
+            uint32_t count; uint32_t at[2 * N];
+            void operator()() const { CallBundle(at, count); }
+        } message;
+        message.count = std::min(count, N);
+        std::memcpy(message.at, lists, 8 * message.count);
+        lists += 2 * message.count;
+        count -= message.count;
+        GxWorker::Submit(message);
+    };
+    while (count > 4) send(std::integral_constant<uint32_t, 16>{});
+    if (count != 0) send(std::integral_constant<uint32_t, 4>{});
 }
 
 void GxCallDisplayListFromFifo(uint32_t listAddr, uint32_t nbytes) { CallDisplayList(listAddr, nbytes, false); }

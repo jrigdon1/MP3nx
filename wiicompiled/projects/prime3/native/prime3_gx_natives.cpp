@@ -26,6 +26,7 @@
 
 // Definitions live in runtime/src/hle/gx (gx_stubs.cpp).
 extern "C" void GX__SetDrawSync_8016e9fc(uint32_t token);
+namespace aurora::gx::fifo { void drain(); }
 
 namespace {
 constexpr uint32_t kGXDataPtr = 0x80683F68;        // __GXData pointer (r2-0x2A58)
@@ -174,6 +175,8 @@ PPC_NATIVE_OVERRIDE_VOID(804D08F8, P3_GXGetGPStatus,
 
 // GXSetDrawSync(u16 token), 0x804D2584. Runs Mario Kart's native, then reports the token as reached once the
 // work before it is done, calling the draw-sync callback as the PE token interrupt would.
+// Prime 1 skins every model into the same buffer and reuses it as soon as the token is back, so the draws waiting in
+// Aurora's queue must have read their vertices by then; otherwise models are drawn with the points of the next one.
 extern "C" void P3_GXSetDrawSync(CpuContext* ctx) {
     const uint32_t token = ctx->gpr[3] & 0xFFFFu;
     GX__SetDrawSync_8016e9fc(token);
@@ -181,6 +184,7 @@ extern "C" void P3_GXSetDrawSync(CpuContext* ctx) {
         GxWorker::Submit([token] {
             static const int slow = [] { const char* v = std::getenv("PRIME_GX_SLOW"); return v ? std::atoi(v) : 0; }(); // test: a slow GPU
             if (slow > 0) std::this_thread::sleep_for(std::chrono::milliseconds(slow));
+            aurora::gx::fifo::drain();
             g_drawSyncToken.store(token, std::memory_order_release);
             g_tokensReached.fetch_add(1, std::memory_order_release);
         });
@@ -189,6 +193,7 @@ extern "C" void P3_GXSetDrawSync(CpuContext* ctx) {
         return;
     }
     GxWorker::Sync();
+    aurora::gx::fifo::drain();
     g_drawSyncToken.store(token, std::memory_order_release);
     const uint32_t callback = ReadGuestWord(kDrawSyncCallback);
     if (callback) {

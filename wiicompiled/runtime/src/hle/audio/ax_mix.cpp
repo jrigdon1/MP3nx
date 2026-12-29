@@ -28,6 +28,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #if defined(__SWITCH__)
 extern "C" void prime_switch_audio_thread(const char* name);
@@ -89,6 +90,7 @@ public:
         m_commandLayout = AXCommandLayout::Auto;
         m_ucodeCrc = 0;
         m_auxOutCount = 0;
+        m_outCount = 0;
         m_auxInCount = 0;
         m_deferredAux = false;
         LoadResamplingCoefficients();
@@ -334,6 +336,21 @@ private:
     // guest thread: the DSP sync mails OUTPUT commands raise (so the mail sequence doesn't
     // depend on where the mix runs)
     void DispatchCommandList() {
+        if (UCodeIsGameCubeAx(m_ucodeCrc)) {
+            // MusyX keeps three sets of every buffer it shares with the DSP, so nothing has to be shadowed here.
+            FlattenGameCubeList();
+            m_deferredAux = false;
+            if (m_mixWorkerEnabled && EnsureMixWorker()) {
+                {
+                    std::lock_guard<std::mutex> lock(m_mixMutex);
+                    m_mixPending = true;
+                }
+                m_mixWake.notify_one();
+            } else {
+                ExecuteGameCubeList();
+            }
+            return;
+        }
         AXCommandLayout layout = m_commandLayout;
         if (layout == AXCommandLayout::Auto) {
             const bool validNew = ScanCommandList(AXCommandLayout::New, nullptr);
@@ -554,6 +571,204 @@ private:
                 break;
             }
         }
+    }
+
+    // ---- GameCube AX (Prime 1's MusyX driver). Command meanings and voice layout as in Dolphin's AX HLE,
+    // checked against the program's own list builder (0x8043FE50).
+    static constexpr uint32_t kGcSamples = 160;   // 5 ms
+    static constexpr uint32_t kGcPbWords = 98; // up to the loop counter
+    enum GcBus : size_t { kGcMainL, kGcMainR, kGcMainS, kGcAuxAL, kGcAuxAR, kGcAuxAS, kGcAuxBL, kGcAuxBR, kGcAuxBS, kGcBusCount };
+    enum GcCmd : uint16_t {
+        GC_SETUP = 0x00, GC_DL_AND_VOL_MIX = 0x01, GC_PB_ADDR = 0x02, GC_PROCESS = 0x03, GC_MIX_AUXA = 0x04,
+        GC_MIX_AUXB = 0x05, GC_UPLOAD_LRS = 0x06, GC_MIX_NOWRITE = 0x09, GC_MORE = 0x0d, GC_OUTPUT = 0x0e,
+        GC_END = 0x0f, GC_MIX_AUXB_LR = 0x10, GC_SET_OPPOSITE_LR = 0x11,
+    };
+
+    static int GcOperandWords(uint16_t cmd) {
+        switch (cmd) {
+        case GC_SETUP: case GC_PB_ADDR: case GC_UPLOAD_LRS: case GC_MIX_NOWRITE: case GC_SET_OPPOSITE_LR: return 2;
+        case GC_DL_AND_VOL_MIX: return 5;
+        case GC_MIX_AUXA: case GC_MIX_AUXB: case GC_MIX_AUXB_LR: case GC_OUTPUT: return 4;
+        case GC_PROCESS: case GC_END: return 0;
+        default: return -1;
+        }
+    }
+
+    // Guest thread: copies the list into one piece, following MORE from part to part.
+    void FlattenGameCubeList() {
+        m_gcList.clear();
+        uint32_t idx = 0;
+        uint32_t size = std::min<uint32_t>(m_cmdListSize, static_cast<uint32_t>(m_cmdList.size()));
+        for (int parts = 0; idx < size;) {
+            const uint16_t cmd = m_cmdList[idx];
+            if (cmd == GC_MORE && idx + 4 <= size && ++parts < 256) {
+                size = std::min<uint32_t>(m_cmdList[idx + 3], static_cast<uint32_t>(m_cmdList.size()));
+                CopyCmdList(Hilo(m_cmdList[idx + 1], m_cmdList[idx + 2]), size);
+                idx = 0;
+                continue;
+            }
+            const int operands = GcOperandWords(cmd);
+            if (operands < 0) {
+                ReportUnknownCommand(cmd, idx);
+                break;
+            }
+            if (cmd == GC_END || idx + 1 + operands > size) {
+                break;
+            }
+            m_gcList.insert(m_gcList.end(), m_cmdList.begin() + idx, m_cmdList.begin() + idx + 1 + operands);
+            idx += 1 + operands;
+        }
+        m_gcList.push_back(GC_END);
+    }
+
+    void ExecuteGameCubeList() {
+        uint32_t pbAddr = 0;
+        for (size_t idx = 0; idx < m_gcList.size();) {
+            const uint16_t* w = m_gcList.data() + idx;
+            idx += 1 + GcOperandWords(w[0]);
+            switch (w[0]) {
+            case GC_SETUP: GcSetup(Hilo(w[1], w[2])); break;
+            case GC_DL_AND_VOL_MIX: {
+                const uint32_t addr = Hilo(w[1], w[2]);
+                for (size_t group = 0; group < 3; ++group) {
+                    for (size_t ch = 0; ch < 3; ++ch) GcMixIn(m_gcBus[group * 3 + ch], addr + ch * kGcSamples * 4, w[3 + group]);
+                }
+                break;
+            }
+            case GC_PB_ADDR: pbAddr = Hilo(w[1], w[2]); break;
+            case GC_PROCESS: GcProcessVoices(pbAddr); break;
+            case GC_MIX_AUXA:
+            case GC_MIX_AUXB: {
+                const size_t bus = w[0] == GC_MIX_AUXA ? kGcAuxAL : kGcAuxBL;
+                for (size_t ch = 0; ch < 3; ++ch) WriteGuestS32Buffer(GcChannel(Hilo(w[1], w[2]), ch), m_gcBus[bus + ch].data(), kGcSamples);
+                for (size_t ch = 0; ch < 3; ++ch) GcMixIn(m_gcBus[ch], GcChannel(Hilo(w[3], w[4]), ch), 0x8000);
+                break;
+            }
+            case GC_MIX_AUXB_LR:
+                for (size_t ch = 0; ch < 2; ++ch) WriteGuestS32Buffer(GcChannel(Hilo(w[1], w[2]), ch), m_gcBus[kGcAuxBL + ch].data(), kGcSamples);
+                for (size_t ch = 0; ch < 2; ++ch) {
+                    ReadGuestS32Buffer(GcChannel(Hilo(w[3], w[4]), ch), m_gcBus[kGcAuxBL + ch].data(), kGcSamples);
+                    for (uint32_t i = 0; i < kGcSamples; ++i) m_gcBus[ch][i] += m_gcBus[kGcAuxBL + ch][i];
+                }
+                break;
+            case GC_UPLOAD_LRS:
+                for (size_t ch = 0; ch < 3; ++ch) WriteGuestS32Buffer(GcChannel(Hilo(w[1], w[2]), ch), m_gcBus[ch].data(), kGcSamples);
+                break;
+            case GC_MIX_NOWRITE:
+                for (size_t ch = 0; ch < 3; ++ch) GcMixIn(m_gcBus[ch], GcChannel(Hilo(w[1], w[2]), ch), 0x8000);
+                break;
+            case GC_SET_OPPOSITE_LR:
+                ReadGuestS32Buffer(Hilo(w[1], w[2]), m_gcBus[kGcMainR].data(), kGcSamples);
+                for (uint32_t i = 0; i < kGcSamples; ++i) m_gcBus[kGcMainL][i] = -m_gcBus[kGcMainR][i];
+                m_gcBus[kGcMainS].fill(0);
+                break;
+            case GC_OUTPUT: GcOutput(Hilo(w[1], w[2]), Hilo(w[3], w[4])); break;
+            default: return;
+            }
+        }
+    }
+
+    // A buffer set is left, right and surround one after the other; address 0 means none.
+    static uint32_t GcChannel(uint32_t base, size_t channel) {
+        return base == 0 ? 0 : base + static_cast<uint32_t>(channel * kGcSamples * sizeof(int32_t));
+    }
+
+    void GcMixIn(std::array<int, kGcSamples>& bus, uint32_t addr, uint16_t volume) {
+        if (addr == 0 || volume == 0) return;
+        std::array<int, kGcSamples> in{};
+        ReadGuestS32Buffer(addr, in.data(), kGcSamples);
+        for (uint32_t i = 0; i < kGcSamples; ++i) bus[i] += static_cast<int>((static_cast<int64_t>(in[i]) * volume) >> 15);
+    }
+
+    void GcSetup(uint32_t addr) {
+        for (size_t bus = 0; bus < kGcBusCount; ++bus, addr += 6) {
+            int value = static_cast<int>(Hilo(MixRead16(addr), MixRead16(addr + 2)));
+            const int delta = value == 0 ? 0 : static_cast<int16_t>(MixRead16(addr + 4));
+            for (int& sample : m_gcBus[bus]) {
+                sample = value;
+                value += delta;
+            }
+        }
+    }
+
+    void GcOutput(uint32_t surroundAddr, uint32_t lrAddr) {
+        WriteGuestS32Buffer(surroundAddr, m_gcBus[kGcMainS].data(), kGcSamples);
+        for (uint32_t i = 0; i < kGcSamples; ++i) {
+            MixWrite16(lrAddr + i * 4, static_cast<uint16_t>(ClampS16(m_gcBus[kGcMainR][i])));
+            MixWrite16(lrAddr + i * 4 + 2, static_cast<uint16_t>(ClampS16(m_gcBus[kGcMainL][i])));
+        }
+    }
+
+    using GcPbWords = std::array<uint16_t, kGcPbWords>;
+
+    // The fields the mixer uses, between the GameCube voice block and the Wii one ProcessVoice's helpers take.
+    template <bool ToGuest>
+    static void GcCopyVoice(GcPbWords& w, AXPBWii& pb) {
+        auto run = [&](size_t word, auto& field) {
+            if constexpr (ToGuest) std::memcpy(&w[word], &field, sizeof(field));
+            else std::memcpy(&field, &w[word], sizeof(field));
+        };
+        run(4, pb.src_type);
+        run(5, pb.coef_select);
+        run(7, pb.running);
+        run(8, pb.is_stream);
+        run(50, pb.vol_env);
+        run(55, pb.audio_addr);
+        run(63, pb.adpcm);
+        run(83, pb.src);
+        run(90, pb.adpcm_loop_info);
+        run(93, pb.lpf);
+    }
+
+    void GcProcessVoices(uint32_t pbAddr) {
+        for (int guard = 0; pbAddr != 0 && guard < 256; ++guard) {
+            GcPbWords w{};
+            if (!MixContains(pbAddr, sizeof(w))) return;
+            for (uint32_t i = 0; i < kGcPbWords; ++i) w[i] = MixRead16(pbAddr + i * 2);
+            uint32_t update = Hilo(w[39], w[40]);
+            for (uint32_t ms = 0; ms < 5; ++ms) {
+                for (uint32_t n = std::min<uint32_t>(w[34 + ms], 64); n != 0; --n, update += 4) {
+                    const uint16_t word = MixRead16(update);
+                    if (word < kGcPbWords) w[word] = MixRead16(update + 2);
+                }
+                if (w[7] == 1) GcProcessVoice(w, ms * 32);
+            }
+            for (uint32_t i = 0; i < kGcPbWords; ++i) MixWrite16(pbAddr + i * 2, w[i]);
+            pbAddr = Hilo(w[0], w[1]);
+        }
+    }
+
+    void GcProcessVoice(GcPbWords& w, uint32_t offset) {
+        constexpr uint32_t count = 32;
+        AXPBWii pb{};
+        GcCopyVoice<false>(w, pb);
+        Accelerator accel;
+        accel.Setup(&pb);
+        accel.CountStreamLoops(&w[97]);
+        std::array<int16_t, count> samples{};
+        Resample(accel, pb, samples.data(), count, BaseCoefficients());
+        pb.vol_env.cur_volume = static_cast<int16_t>(AxMixKernels::ScaleRamp(
+            samples.data(), count, static_cast<uint16_t>(pb.vol_env.cur_volume),
+            static_cast<uint16_t>(pb.vol_env.cur_volume_delta)));
+        if (pb.lpf.on) LowPassFilter(samples.data(), count, pb.lpf);
+
+        // Bus, its bit and ramp bit in the mixer control, its volume pair (word) and its last sample (word).
+        struct Route { GcBus bus; uint16_t bit, ramp; uint8_t volume, last; };
+        static constexpr Route routes[] = {
+            {kGcMainL, 0x0001, 0x0008, 9, 41},  {kGcMainR, 0x0002, 0x0008, 11, 44},  {kGcMainS, 0x0004, 0x0008, 23, 47},
+            {kGcAuxAL, 0x0010, 0x0040, 13, 42}, {kGcAuxAR, 0x0020, 0x0040, 15, 45},  {kGcAuxAS, 0x0080, 0x0100, 25, 48},
+            {kGcAuxBL, 0x0200, 0x0800, 17, 43}, {kGcAuxBR, 0x0400, 0x0800, 19, 46},  {kGcAuxBS, 0x1000, 0x2000, 21, 49},
+        };
+        const uint16_t control = w[6];
+        for (const Route& route : routes) {
+            if ((control & route.bit) == 0) continue;
+            VolumeData volume{w[route.volume], w[route.volume + 1]};
+            int16_t last = static_cast<int16_t>(w[route.last]);
+            MixAdd(m_gcBus[route.bus].data() + offset, samples.data(), count, volume, last, (control & route.ramp) != 0);
+            w[route.volume] = volume.volume;
+            w[route.last] = static_cast<uint16_t>(last);
+        }
+        GcCopyVoice<true>(w, pb);
     }
 
     void ReportUnknownCommand(uint16_t cmd, uint32_t word) {
@@ -1263,9 +1478,18 @@ private:
             pcm[i * 2] = right;
             pcm[i * 2 + 1] = left;
         }
-        // The AI frame (contiguous right/left interleaved) lands in guest memory directly
-        // even from the worker: its only reader, PushAudioBlock, runs after Audio_HLE_Tick
-        // has joined the worker, so the guest never observes a half-written frame.
+        // From the worker the AI frame (contiguous right/left interleaved) waits for JoinMix. The Trilogy menu's
+        // movie player copies this buffer inside the callback that started the mix; on the console the DSP is still
+        // busy then, so it always gets the previous contents. Written directly, it got old or new depending on
+        // which thread was faster: blocks out of order, heard as crackling.
+        if (m_deferredAux && m_outCount < m_out.size()) {
+            m_out[m_outCount++] = {lrAddr, pcm};
+            return;
+        }
+        WriteFrame(lrAddr, pcm);
+    }
+
+    static void WriteFrame(uint32_t lrAddr, const std::array<int16_t, kAxSamplesPerFrame * 2>& pcm) {
         if (uint8_t* host = MixResolveRange(lrAddr, pcm.size() * sizeof(int16_t))) {
             for (size_t i = 0; i < pcm.size(); ++i) {
                 BigEndian::Write16(host + i * sizeof(uint16_t), static_cast<uint16_t>(pcm[i]));
@@ -1331,6 +1555,10 @@ private:
 
     // Guest thread only, with the worker joined.
     void PublishAuxOutputs() {
+        for (uint32_t i = 0; i < m_outCount; ++i) {
+            WriteFrame(m_out[i].addr, m_out[i].pcm);
+        }
+        m_outCount = 0;
         for (uint32_t i = 0; i < m_auxOutCount; ++i) {
             WriteGuestS32Buffer(m_auxOut[i].addr, m_auxOut[i].data.data(), kAxSamplesPerFrame);
         }
@@ -1387,7 +1615,11 @@ private:
             }
 
             try {
-                ExecuteCommandList(m_mixLayout, m_mixCmdListSize);
+                if (UCodeIsGameCubeAx(m_ucodeCrc)) {
+                    ExecuteGameCubeList();
+                } else {
+                    ExecuteCommandList(m_mixLayout, m_mixCmdListSize);
+                }
             } catch (const std::exception& error) {
                 ReportMixWorkerFailure(error.what());
             } catch (...) {
@@ -1429,6 +1661,8 @@ private:
     // are 18 samples per frame rather than 96.
     std::array<std::array<int, kAxSamplesPerFrame>, kAxRegularBusCount> m_bus{};
     std::array<std::array<int, kAxWiimoteSamplesPerFrame>, kAxWiimoteBusCount> m_wmBus{};
+    std::vector<uint16_t> m_gcList;
+    std::array<std::array<int, kGcSamples>, kGcBusCount> m_gcBus{};
     uint16_t m_lastMainVolume = 0x8000;
     std::array<uint16_t, 3> m_lastAuxVolumes{};
 
@@ -1452,6 +1686,9 @@ private:
     // worker is signalled and read by whichever thread runs the mix.
     bool m_deferredAux = false;
     uint32_t m_auxOutCount = 0;
+    struct OutFrame { uint32_t addr = 0; std::array<int16_t, kAxSamplesPerFrame * 2> pcm{}; };
+    uint32_t m_outCount = 0;
+    std::array<OutFrame, 2> m_out{};
     uint32_t m_auxInCount = 0;
     std::array<AuxBlock, 24> m_auxOut{};
     std::array<AuxBlock, 24> m_auxIn{};

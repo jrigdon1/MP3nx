@@ -111,6 +111,12 @@ extern "C" {
  */
 #define GX_AURORA_DRAW_MESH 0x0044
 
+/**
+ * Draws a mesh once for every entry of a row (AuroraRow), each with its own matrices: u64 mesh, u64 row, u32 mask of
+ * the texture coordinates that use the entry's texture matrix. The command holds a reference to both.
+ */
+#define GX_AURORA_DRAW_ROW 0x0045
+
 /** Sets whether subsequent draws wait for pipeline compilation. Followed by a u8 boolean. */
 #define GX_AURORA_SET_DRAWS_BLOCKING 0x0042
 
@@ -364,6 +370,18 @@ AuroraMesh* AuroraMeshCreate(const void* list, u32 nbytes, u32 vertexSize);
 u32 AuroraMeshBytes(const AuroraMesh* mesh);
 void AuroraMeshRelease(AuroraMesh* mesh);
 void GXCallMesh(AuroraMesh* mesh);
+
+/**
+ * A row of copies of one model that differ only in their matrices (the ice spikes of Metroid Prime 3): 36 floats an
+ * entry, the position, normal and texture matrix (3x4, by rows, host byte order). Up to ten entries become one draw.
+ */
+typedef struct AuroraRow AuroraRow;
+AuroraRow* AuroraRowCreate(u32 count);
+float* AuroraRowData(AuroraRow* row);
+u32 AuroraRowCount(const AuroraRow* row);
+void AuroraRowHold(AuroraRow* row);
+void AuroraRowRelease(AuroraRow* row);
+void GXCallRow(AuroraMesh* mesh, AuroraRow* row, u32 texCoords);
 
 /** Hands the meshes GXCallMesh has left waiting to the FIFO processor (nothing written after the last of them). */
 void AuroraPublishMeshes(void);

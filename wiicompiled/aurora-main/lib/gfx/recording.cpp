@@ -1268,6 +1268,8 @@ void push_draw_command(gx::DrawData data) {
   push_draw_command(make_draw_command<gx::render>(data));
 }
 
+DrawEncoder gx_draw_encoder() { return encode_draw<gx::render, gx::DrawData>; }
+
 #ifdef AURORA_ENABLE_RMLUI
 template <>
 void push_draw_command(rmlui::DrawData data) {

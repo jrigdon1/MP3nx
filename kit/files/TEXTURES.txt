@@ -1,0 +1,13 @@
+TEXTURE PACKS
+
+Put a pack's files in switch/prime3/textures/prime3 on the SD card. Folders inside it are fine.
+
+Files: named the way the Dolphin emulator names them (tex1_<width>x<height>_..._<format>), as .dds or .png.
+DDS with mipmaps (BC1, BC3 or BC7) is best: it loads faster and needs less memory. PNG works but is slower.
+
+On and off, while playing: press - and + together, then "Texture pack".
+
+The game also reads these lines from switch/prime3/perf.cfg (the numbers are what it uses without them):
+  texture_max 1024     larger DDS pictures are loaded at this size
+  texture_mb 384       memory for the pack, 64 to 768
+  button_icons 1       0 shows the Wii's buttons again

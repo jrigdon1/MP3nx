@@ -73,13 +73,19 @@ extern "C" void DCInvalidateRange_801a1600(uint32_t addr, uint32_t length)
     DcRangeOp("DCInvalidateRange_801a1600", addr, length);
 }
 
+#if defined(RECOMP_TRILOGY)
+uint32_t g_miiFlushReturns[3]{}; // set by the program's own natives when it draws Miis (fe_menu_natives.cpp)
+#else
+static constexpr uint32_t g_miiFlushReturns[3]{0x800F27E8u, 0x800F27F0u, 0x800F3074u};
+#endif
+
 extern "C" void DCFlushRange_801a162c(uint32_t addr, uint32_t length)
 {
 #if defined(RECOMP_GAME_PRIME3)
     // CMiiHelper draws a Mii's face, copies it from the frame buffer into its icon and then flushes the icon, which the
     // processor never wrote (0x800F27E4, and once more in CTexture::UnLock; 0x800F3070 the same for the part of the screen it puts back afterwards). A flush over
     // a copy counts as new contents here, the copy was dropped and the faces came out as noise.
-    if (const CpuContext* cpu = TryGetCpuContext(); cpu != nullptr && (cpu->lr == 0x800F27E8u || cpu->lr == 0x800F27F0u || cpu->lr == 0x800F3074u)) {
+    if (const CpuContext* cpu = TryGetCpuContext(); cpu != nullptr && (cpu->lr == g_miiFlushReturns[0] || cpu->lr == g_miiFlushReturns[1] || cpu->lr == g_miiFlushReturns[2])) {
         return;
     }
 #endif

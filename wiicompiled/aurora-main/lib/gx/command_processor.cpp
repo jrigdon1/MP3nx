@@ -20,7 +20,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -166,6 +168,8 @@ struct DrawCache {
   uint32_t interpUniformBase = UINT32_MAX;
   u32 interpCurrentMatrix = 0;
   bool interpRecorded = false;
+  int recent = -1;             // entry of sRecent these settings came from
+  bool sharedShape = false;    // the last draw's vertices are not at the end of the buffer: nothing can be joined to it
 };
 DrawCache sDrawCache;
 // Uniform block of the draw being recorded for interpolation, in memory it can read back.
@@ -465,6 +469,14 @@ static void handle_draw_overrun(size_t totalVtxBytes, ByteReader& reader) noexce
   Log.warn("draw vertex data overrun: need {} bytes at pos {}, have {}; skipping the rest of the buffer",
            totalVtxBytes, pos, reader.remaining());
   Log.warn("  hex dump around draw cmd (pos {}-{}):{}", dumpStart, dumpEnd - 1, hex);
+  std::string layout;
+  for (int a = 0; a < 26; ++a)
+    if (g_gxState.vtxDesc[a] != GX_NONE)
+      layout += fmt::format(" {}:{}", a, static_cast<int>(g_gxState.vtxDesc[a]));
+  std::string head;
+  for (size_t i = 0; i < 64 && i < size; i++) head += fmt::format(" {:02x}", data[i]);
+  Log.warn("  buffer of {} bytes starts{}", size, head);
+  Log.warn("  vertex layout{}; format {} last size {}", layout, data[cmdPos] & 7, g_gxState.lastVtxSize);
   reader.skip(reader.remaining());
 }
 
@@ -552,6 +564,148 @@ struct KnownMaterial {
 };
 static std::unordered_map<HashType, KnownMaterial> sKnownMaterials;
 
+// Materials that take turns (a spike of ice has three, hundreds of spikes a picture): the last ones drawn with, their
+// textures and the bind group made of them. Everything is compared in full before it is used again.
+// perf.cfg `short_draw` (PC: PRIME_SHORT_DRAW): 1 on (default), 0 off, 3 off and on by turns with the times ("[short]").
+struct RecentMaterial {
+  PipelineConfig config{};
+  uint64_t targetLayoutKey = 0;
+  KnownMaterial* material = nullptr; // stays where it is in sKnownMaterials
+  gfx::PipelineRef pipelineRef{};
+  DrawStats::Material* stats = nullptr;
+  uint32_t statsRound = 0;
+  int next = -1; // the entry that came after this one the last time
+  // Textures, for the picture and bind generation they were worked out in
+  uint32_t picture = 0;
+  uint64_t bindGeneration = 0;
+  std::array<GXTexObj_, MaxTextures> loaded{};
+  std::array<gfx::TextureBind, MaxTextures> textures{};
+  GXBindGroups bindGroups{};
+};
+static std::array<RecentMaterial, 8> sRecent;
+static int sRecentNext = 0;
+static uint32_t sPicture = 1, sStatsRound = 1;
+static bool sShortDraw = true;
+static struct { uint64_t ns[2]{}, draws[2]{}, pictures[2]{}, materials = 0, asked = 0, binds = 0, bindsAsked = 0, shapes = 0, wrong = 0; } sShort;
+
+static int short_draw_mode() noexcept {
+#if defined(__SWITCH__)
+  static const int mode = kartpad_opt("short_draw", 1);
+#else
+  static const int mode = [] { const char* e = std::getenv("PRIME_SHORT_DRAW"); return e != nullptr ? std::atoi(e) : 1; }();
+#endif
+  return mode;
+}
+
+// PC, PRIME_SHORT_CHECK=1: everything taken from sRecent is worked out the long way too and compared.
+static bool short_check() noexcept {
+#if defined(__SWITCH__)
+  return false;
+#else
+  static const bool on = std::getenv("PRIME_SHORT_CHECK") != nullptr;
+  return on;
+#endif
+}
+
+static int find_recent(const PipelineConfig& config, uint64_t layout, int before) noexcept {
+  const auto same = [&](int i) {
+    const auto& e = sRecent[i];
+    return e.material != nullptr && e.targetLayoutKey == layout && std::memcmp(&e.config, &config, sizeof(config)) == 0;
+  };
+  const int guess = before >= 0 ? sRecent[before].next : -1;
+  if (guess >= 0 && same(guess)) {
+    return guess;
+  }
+  for (int i = 0; i < static_cast<int>(sRecent.size()); ++i) {
+    if (i != guess && same(i)) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+// The textures this material had, if the game has loaded exactly those again.
+static bool take_recent_textures(RecentMaterial& e, const ShaderInfo& info, uint64_t generation) noexcept {
+  if (e.picture != sPicture || e.bindGeneration != generation) {
+    return false;
+  }
+  for (u32 i = 0; i < MaxTextures; ++i) {
+    if (info.sampledTextures.test(i) && std::memcmp(&e.loaded[i], &g_gxState.loadedTextures[i], sizeof(GXTexObj_)) != 0) {
+      return false;
+    }
+  }
+  for (u32 i = 0; i < MaxTextures; ++i) {
+    if (info.sampledTextures.test(i)) {
+      g_gxState.textures[i] = e.textures[i];
+    }
+  }
+  return true;
+}
+
+static void keep_recent_textures(RecentMaterial& e, const ShaderInfo& info, const GXBindGroups& groups, uint64_t generation) noexcept {
+  e.picture = 0;
+  for (u32 i = 0; i < MaxTextures; ++i) {
+    if (!info.sampledTextures.test(i)) {
+      if (info.sampledIndTextures.test(i)) {
+        return; // bound without being worked out here
+      }
+      continue;
+    }
+    const auto& obj = g_gxState.loadedTextures[i];
+    const u32 format = obj.format();
+    if (obj.texObjId == 0 || format == GX_TF_C4 || format == GX_TF_C8 || format == GX_TF_C14X2) {
+      return; // no identity, or colours of its own
+    }
+    std::memcpy(&e.loaded[i], &obj, sizeof(obj));
+    e.textures[i] = g_gxState.textures[i];
+  }
+  e.bindGroups = groups;
+  e.bindGeneration = generation;
+  e.picture = sPicture;
+}
+
+// Between two pictures: nothing of the last one's buffers and bind groups may be used again.
+static void short_draw_picture() noexcept {
+  if (++sPicture == 0) {
+    sPicture = 1;
+  }
+  sDrawCache.sharedShape = false;
+  const int mode = short_draw_mode();
+  if (mode != 3) {
+    sShortDraw = mode != 0;
+    if (!short_check()) {
+      return;
+    }
+  }
+  ++sShort.pictures[sShortDraw];
+  static uint32_t count = 0;
+  if (++count % 60 == 0 && mode == 3) {
+    sShortDraw = !sShortDraw;
+    sDrawCache.recent = -1;
+  }
+  if (count % 960 == 0) {
+    const auto us = [](int m) { return sShort.draws[m] != 0 ? sShort.ns[m] / 1000.0 / sShort.draws[m] : 0.0; };
+    const auto ms = [](int m) { return sShort.pictures[m] != 0 ? sShort.ns[m] / 1e6 / sShort.pictures[m] : 0.0; };
+    std::printf("[short] setting up draws: long way %.2f ms a picture (%.2f us each), short way %.2f ms (%.2f us each); materials found %llu of %llu, "
+                "textures %llu of %llu, shapes shared %llu; differences %llu\n", ms(0), us(0), ms(1), us(1),
+                static_cast<unsigned long long>(sShort.materials), static_cast<unsigned long long>(sShort.asked), static_cast<unsigned long long>(sShort.binds),
+                static_cast<unsigned long long>(sShort.bindsAsked), static_cast<unsigned long long>(sShort.shapes), static_cast<unsigned long long>(sShort.wrong));
+    std::fflush(stdout);
+    sShort = {};
+  }
+}
+
+struct ShortTimer {
+  std::chrono::steady_clock::time_point start;
+  const bool on = short_draw_mode() == 3;
+  ShortTimer() noexcept { if (on) start = std::chrono::steady_clock::now(); }
+  ~ShortTimer() {
+    if (!on) return;
+    sShort.ns[sShortDraw] += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+    ++sShort.draws[sShortDraw];
+  }
+};
+
 static void stats_material(const PipelineConfig& config, const ShaderInfo& info, HashType key) noexcept {
   auto& m = sStats.materials[key];
   sStats.current = &m;
@@ -599,6 +753,7 @@ static void stats_frame() noexcept {
                 m.manyMatrices ? " matrices" : "");
   }
   s = {};
+  ++sStatsRound;
 }
 
 // Most vertex arrays are level geometry that never changes, some 5 MiB of it in every frame. Hashing and copying it
@@ -698,6 +853,7 @@ static void note_upload(const uint8_t* data, u32 size, HashType hash, uint64_t g
 
 void reset_array_uploads() noexcept {
   sArrayUploads.clear();
+  short_draw_picture();
   ++sKeptFrame;
   if (sKeptFull || sKeptArrays.size() > 16384) {
     sKeptArrays.clear();
@@ -748,6 +904,42 @@ static gfx::Range upload_array(const uint8_t* data, u32 size) noexcept {
   return range;
 }
 
+// Test aid: the draws of one picture, one line each ([draw]). PC: PRIME_DRAW_LIST=seconds after the first draw, Switch: perf.cfg draw_list.
+static int draw_list_frame() noexcept {
+#if defined(__SWITCH__)
+  static const int at = kartpad_opt("draw_list", 0);
+#else
+  static const int at = [] { const char* e = std::getenv("PRIME_DRAW_LIST"); return e != nullptr ? std::atoi(e) : 0; }();
+#endif
+  return at;
+}
+static void list_draw(int from, GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8* v) noexcept {
+  static const auto start = std::chrono::steady_clock::now();
+  const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+  if (t < from || t > from + 0.05) return;
+  const auto& s = g_gxState;
+  const auto& o = s.loadedTextures[0];
+  char hex[200] = {};
+  const int bytes = v != nullptr ? std::min<int>(48, s.lastVtxSize * vtxCount) : 0;
+  for (int i = 0; i < bytes; ++i) std::snprintf(hex + i * 2, 3, "%02x", v[i]);
+  char desc[80] = {};
+  int n = 0;
+  for (int i = 0; i <= GX_VA_TEX7 && n < 70; ++i) n += std::snprintf(desc + n, sizeof desc - n, "%d", static_cast<int>(s.vtxDesc[i]));
+  std::printf("[draw] prim %02x fmt %d x%d desc %s tev %d gens %d chans %d blend %d %d %d zwrite %d alpha %d %d %d tex %dx%d fmt %x lod %.1f-%.1f bias %.2f tcg %d %d mtx %d v %s data %p id %x ver %x %016llx bound %p\n", prim, fmt, vtxCount, desc,
+              s.numTevStages, s.numTexGens, s.numChans, s.blendMode, s.blendFacSrc, s.blendFacDst, s.depthUpdate, s.alphaCompare.comp0, s.alphaCompare.ref0, s.alphaCompare.comp1, o.width(), o.height(), o.format(),
+              o.min_lod(), o.max_lod(), o.lod_bias(), s.tcgs[0].type, s.tcgs[0].src, s.tcgs[0].mtx, hex, o.data, o.texObjId, o.texDataVersion,
+              o.data != nullptr && o.format() == GX_TF_CMPR ? static_cast<unsigned long long>(xxh3_hash_s(o.data, o.width() * o.height() / 2)) : 0ull, static_cast<const void*>(s.textures[0].ref.get()));
+}
+
+// See DrawData::groupKind.
+static uint32_t group_kind(const PipelineConfig& c) noexcept {
+  if (!c.depthCompare || (c.depthFunc != GX_LEQUAL && c.depthFunc != GX_LESS) || !c.colorUpdate) return 0;
+  const bool solid = c.blendMode == GX_BM_NONE || (c.blendMode == GX_BM_BLEND && c.blendFacSrc == GX_BL_ONE && c.blendFacDst == GX_BL_ZERO);
+  if (solid) return c.depthUpdate ? 1 : 0;
+  if (c.blendMode != GX_BM_BLEND || c.depthUpdate) return 0;
+  return c.blendFacDst == GX_BL_INVSRCALPHA ? 2 : c.blendFacDst == GX_BL_ONE ? 3 : 0;
+}
+
 // `vertexData` is the command-stream copy of the vertices staged at `vertRange`; interpolation reads
 // it instead of the write-combined staging.
 static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8* vertexData, gfx::Range vertRange,
@@ -777,6 +969,31 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     const auto prevSampledTextures = cache.shaderInfo.sampledTextures;
     const auto prevSampledIndTextures = cache.shaderInfo.sampledIndTextures;
     populate_pipeline_config(cache.config, prim, fmt);
+    const int before = cache.recent;
+    cache.recent = sShortDraw ? find_recent(cache.config, targetLayoutKey, before) : -1;
+    sShort.asked += sShortDraw;
+    if (cache.recent >= 0) {
+      auto& e = sRecent[cache.recent];
+      ++sShort.materials;
+      if (before >= 0) {
+        sRecent[before].next = cache.recent;
+      }
+      if (short_check()) {
+        const auto known = sKnownMaterials.find(xxh3_hash(cache.config));
+        sShort.wrong += known == sKnownMaterials.end() || &known->second != e.material || gfx::pipeline_ref(cache.config) != e.pipelineRef;
+      }
+      cache.shaderInfo = e.material->info;
+      cache.matrixUse = e.material->matrixUse;
+      cache.indexedMatrices = e.material->indexedMatrices;
+      cache.pipelineRef = e.pipelineRef;
+      if (e.statsRound == sStatsRound) {
+        sStats.current = e.stats;
+      } else {
+        stats_material(cache.config, cache.shaderInfo, e.material->statsKey);
+        e.stats = sStats.current;
+        e.statsRound = sStatsRound;
+      }
+    } else {
     auto [known, isNew] = sKnownMaterials.try_emplace(xxh3_hash(cache.config));
     KnownMaterial& material = known->second;
     if (isNew) {
@@ -788,6 +1005,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     cache.shaderInfo = material.info;
     cache.matrixUse = material.matrixUse;
     cache.indexedMatrices = material.indexedMatrices;
+    bool ready = true;
     const auto builtEnd = material.built.begin() + material.builtCount;
     if (const auto built = std::find_if(material.built.begin(), builtEnd,
                                         [&](const auto& entry) { return entry.first == targetLayoutKey; });
@@ -795,9 +1013,39 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
       cache.pipelineRef = built->second;
     } else {
       cache.pipelineRef = gfx::pipeline_ref(cache.config);
+      ready = false;
       if (material.builtCount < material.built.size() && gfx::pipeline_ready(cache.pipelineRef)) {
         material.built[material.builtCount++] = {targetLayoutKey, cache.pipelineRef};
       }
+    }
+#if !defined(__SWITCH__)
+    if (static const bool tell = std::getenv("PRIME_PIXELS") != nullptr; tell) {
+      static absl::flat_hash_map<uint32_t, bool> told;
+      if (told.try_emplace(static_cast<uint32_t>(cache.pipelineRef), true).second) {
+        const auto& c = cache.config;
+        std::printf("[pipe] %08x material %08x stages %u textures %u lit %d indirect %d blend %d %d %d zwrite %d zfunc %d\n", static_cast<uint32_t>(cache.pipelineRef),
+                    static_cast<uint32_t>(material.statsKey), c.shaderConfig.tevStageCount, static_cast<u32>(cache.shaderInfo.sampledTextures.count()),
+                    cache.shaderInfo.lightingEnabled, cache.shaderInfo.usedIndStages.any(), c.blendMode, c.blendFacSrc, c.blendFacDst, c.depthUpdate, c.depthFunc);
+      }
+    }
+#endif
+    stats_material(cache.config, cache.shaderInfo, material.statsKey);
+    if (sShortDraw && ready) {
+      cache.recent = sRecentNext;
+      sRecentNext = (sRecentNext + 1) % static_cast<int>(sRecent.size());
+      auto& e = sRecent[cache.recent];
+      std::memcpy(static_cast<void*>(&e.config), &cache.config, sizeof(e.config));
+      e.targetLayoutKey = targetLayoutKey;
+      e.material = &material;
+      e.pipelineRef = cache.pipelineRef;
+      e.stats = sStats.current;
+      e.statsRound = sStatsRound;
+      e.next = -1;
+      e.picture = 0;
+      if (before >= 0) {
+        sRecent[before].next = cache.recent;
+      }
+    }
     }
     cache.targetLayoutKey = targetLayoutKey;
     cache.fmt = fmt;
@@ -805,7 +1053,6 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     cache.hasPipeline = true;
     ++sStats.configs;
     sStats.pipelines += cache.pipelineRef != previousPipeline;
-    stats_material(cache.config, cache.shaderInfo, material.statsKey);
     state.dirty = (state.dirty & ~DirtyPipeline) | DirtyUniform;
     if (!hadPipeline || prevSampledTextures != cache.shaderInfo.sampledTextures ||
         prevSampledIndTextures != cache.shaderInfo.sampledIndTextures) {
@@ -818,9 +1065,30 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   if (!bindGroupsValid) {
     ++sStats.binds;
     const auto prevBindGroup = cache.bindGroups.textureBindGroup;
-    resolve_sampled_textures(cache.shaderInfo);
-    cache.bindGroups = build_bind_groups(cache.shaderInfo);
+    RecentMaterial* const recent = sShortDraw && cache.recent >= 0 ? &sRecent[cache.recent] : nullptr;
     cache.bindGeneration = texture::current_bind_generation();
+    sShort.bindsAsked += sShortDraw;
+    if (recent != nullptr && take_recent_textures(*recent, cache.shaderInfo, cache.bindGeneration)) {
+      ++sShort.binds;
+      cache.bindGroups = recent->bindGroups;
+      if (short_check()) {
+        for (u32 i = 0; i < MaxTextures; ++i) {
+          if (cache.shaderInfo.sampledTextures.test(i)) {
+            state.textures[i].generation = 0; // look everything up again
+          }
+        }
+        resolve_sampled_textures(cache.shaderInfo);
+        const auto groups = build_bind_groups(cache.shaderInfo);
+        sShort.wrong += groups.textureBindGroup != cache.bindGroups.textureBindGroup || groups.textureBindGroupHandle != cache.bindGroups.textureBindGroupHandle;
+      }
+    } else {
+      resolve_sampled_textures(cache.shaderInfo);
+      cache.bindGroups = build_bind_groups(cache.shaderInfo);
+      cache.bindGeneration = texture::current_bind_generation();
+      if (recent != nullptr) {
+        keep_recent_textures(*recent, cache.shaderInfo, cache.bindGroups, cache.bindGeneration);
+      }
+    }
     state.dirty &= ~DirtyTextures;
     // For texture_size_bias uniform
     if (cache.bindGroups.textureBindGroup != prevBindGroup) {
@@ -910,6 +1178,9 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
     }
   }
   immediates.fogRangeBase = cache.fogRange.offset / sizeof(u32);
+  if (cache.config.shaderConfig.alphaCompare.ref0 == AlphaRefDynamic) {
+    immediates.alphaRef = state.alphaCompare.ref0;
+  }
 
   state.dirty &= ~DirtyImmediates;
 
@@ -921,7 +1192,9 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
   } else if (prim == GX_POINTS) {
     instanceCount = vtxCount;
   }
+  if (const int from = draw_list_frame(); from != 0) list_draw(from, prim, fmt, vtxCount, vertexData);
   cache.lastDrawFmt = fmt;
+  cache.sharedShape = false;
   ++sStats.draws;
   if (sStats.current != nullptr) {
     ++sStats.current->draws;
@@ -939,6 +1212,7 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, const u8*
       .indexCount = numIndices,
       .instanceCount = instanceCount,
       .dstAlpha = state.dstAlpha,
+      .groupKind = group_kind(cache.config),
   });
 }
 
@@ -957,6 +1231,21 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, c
   }
 
   push_gx_draw(prim, fmt, vtxCount, vertexData, vertRange, idxRange, numIndices);
+}
+
+// The shape the last draw was made of (held, so it cannot go away), to remember that something is joined to it.
+static const AuroraMesh* sLastMesh = nullptr;
+static void set_last_mesh(const AuroraMesh* mesh) noexcept {
+  if (mesh == sLastMesh) return;
+  if (mesh != nullptr) const_cast<AuroraMesh*>(mesh)->references.fetch_add(1, std::memory_order_relaxed);
+  if (sLastMesh != nullptr) AuroraMeshRelease(const_cast<AuroraMesh*>(sLastMesh));
+  sLastMesh = mesh;
+}
+static void note_join() noexcept {
+  if (sLastMesh != nullptr) {
+    sLastMesh->joined = true;
+    set_last_mesh(nullptr);
+  }
 }
 
 static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& reader) noexcept {
@@ -996,8 +1285,10 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
     return;
   }
 
-  const bool cleanState = g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
+  const bool wouldJoin = g_gxState.dirty == 0 && fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0 &&
                           prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
+  if (wouldJoin) note_join();
+  const bool cleanState = wouldJoin && !sDrawCache.sharedShape;
   auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
   const bool canMerge = lastDraw != nullptr && lastDraw->instanceCount == 1 &&
                         u32(lastDraw->vtxCount) + vtxCount <= 0xffff;
@@ -1049,6 +1340,7 @@ static void draw_prim(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& 
   }
 
   handle_draw_unmerged(prim, fmt, vtxCount, vertexData.data(), vertRange);
+  set_last_mesh(nullptr);
 }
 
 static void handle_draw(u8 cmd, ByteReader& reader) noexcept {
@@ -1064,6 +1356,7 @@ static void handle_draw(u8 cmd, ByteReader& reader) noexcept {
 // A display list joined ahead of time: what draw_prim does for each of its primitives, once for all of them.
 static void draw_mesh(const AuroraMesh& mesh) noexcept {
   ZoneScoped;
+  const ShortTimer timer;
   const u32 vtxSize = g_gxState.lastVtxFmt == mesh.fmt ? g_gxState.lastVtxSize : calc_vtx_size(mesh.fmt);
   if (vtxSize != mesh.vertexSize) {
     process(mesh.list.data(), static_cast<u32>(mesh.list.size()));
@@ -1076,17 +1369,31 @@ static void draw_mesh(const AuroraMesh& mesh) noexcept {
   }
   const auto vtxCount = static_cast<u16>(mesh.vertexCount);
   const auto numIndices = static_cast<u32>(mesh.indices.size());
-  const bool cleanState = g_gxState.dirty == 0 && mesh.fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0;
+  const bool wouldJoin = g_gxState.dirty == 0 && mesh.fmt == sDrawCache.lastDrawFmt && sDrawCache.lineMode == 0;
+  if (wouldJoin) note_join();
+  const bool cleanState = wouldJoin && !sDrawCache.sharedShape;
   auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
   const bool canMerge =
       lastDraw != nullptr && lastDraw->instanceCount == 1 && u32(lastDraw->vtxCount) + mesh.vertexCount <= 0xffff;
   sStats.meshes += 1;
   sStats.meshPrimitives += mesh.primitives;
+  if (!canMerge && sShortDraw && mesh.sharedPicture == sPicture && !mesh.joined) {
+    // This picture's buffers hold the shape already.
+    ++sShort.shapes;
+    push_gx_draw(GX_TRIANGLES, mesh.fmt, vtxCount, mesh.vertices.data(), mesh.sharedVerts, mesh.sharedIndices, numIndices);
+    sDrawCache.sharedShape = true;
+    set_last_mesh(&mesh);
+    return;
+  }
   const gfx::Range vertRange = gfx::push_verts(mesh.vertices.data(), vtxBytes, canMerge ? 0 : 4);
   if (!canMerge) {
     const gfx::Range idxRange =
         gfx::push_indices(reinterpret_cast<const u8*>(mesh.indices.data()), idxBytes, 4);
     push_gx_draw(GX_TRIANGLES, mesh.fmt, vtxCount, mesh.vertices.data(), vertRange, idxRange, numIndices);
+    mesh.sharedVerts = vertRange;
+    mesh.sharedIndices = idxRange;
+    mesh.sharedPicture = sPicture;
+    set_last_mesh(&mesh);
     return;
   }
   static ByteBuffer idxBuf;
@@ -1126,6 +1433,270 @@ static void draw_mesh(const AuroraMesh& mesh) noexcept {
     sStats.current->vertices += vtxCount;
   }
 }
+
+// A row of copies of one model (AuroraRow). Ten of them make one draw: position matrices 0-9 and texture matrices 0-9
+// hold theirs, and every vertex names its copy, as the game's own skinned models do. That is another shader; until it is
+// ready, and where the material needs the matrices for something else, the copies are drawn one by one.
+struct RowShape { // the vertices of ten copies, with the matrix numbers in front
+  const AuroraMesh* mesh = nullptr; // held
+  u32 texCoords = 0;
+  uint32_t used = 0;    // the picture
+  std::vector<u8> vertices;
+  std::vector<u16> indices;
+  uint32_t sharedPicture = 0;
+  gfx::Range verts{}, idx{};
+};
+static struct { uint64_t rows = 0, copies = 0, draws = 0, single = 0; uint32_t pictures = 0, last = 0, told = 0; } sRows;
+constexpr u32 kRowCopies = 10;
+
+static RowShape& row_shape(const AuroraMesh& mesh, u32 texCoords) {
+  static std::array<RowShape, 24> shapes;
+  RowShape* oldest = &shapes[0];
+  for (auto& s : shapes) {
+    if (s.mesh == &mesh && s.texCoords == texCoords) {
+      s.used = sPicture;
+      return s;
+    }
+    if (s.mesh == nullptr ? oldest->mesh != nullptr : oldest->mesh != nullptr && s.used < oldest->used) oldest = &s;
+  }
+  auto& s = *oldest;
+  if (s.mesh != nullptr) AuroraMeshRelease(const_cast<AuroraMesh*>(s.mesh));
+  const_cast<AuroraMesh&>(mesh).references.fetch_add(1, std::memory_order_relaxed);
+  s.mesh = &mesh;
+  s.texCoords = texCoords;
+  s.used = sPicture;
+  s.sharedPicture = 0;
+  s.vertices.clear();
+  s.indices.clear();
+  for (u32 copy = 0; copy < kRowCopies; ++copy) {
+    for (u32 v = 0; v < mesh.vertexCount; ++v) {
+      s.vertices.push_back(static_cast<u8>(copy * 3));
+      for (u32 bits = texCoords; bits != 0; bits &= bits - 1) s.vertices.push_back(static_cast<u8>(GX_TEXMTX0 + copy * 3));
+      const auto* from = mesh.vertices.data() + size_t{v} * mesh.vertexSize;
+      s.vertices.insert(s.vertices.end(), from, from + mesh.vertexSize);
+    }
+    for (const u16 i : mesh.indices) s.indices.push_back(static_cast<u16>(i + copy * mesh.vertexCount));
+  }
+  return s;
+}
+
+#if !defined(__SWITCH__)
+// PRIME_ROWS_CHECK=1: the game draws every copy itself and the row is only compared with that: each copy's matrices and
+// everything else the draw depends on.
+struct RowSeen {
+  const AuroraMesh* mesh;
+  PnMtx pn;
+  std::array<Mat3x4<float>, MaxTexMtx> tex;
+  std::array<HashType, 10> rest;
+};
+static std::vector<RowSeen> sRowSeen;
+static bool rows_check() noexcept {
+  static const bool on = std::getenv("PRIME_ROWS_CHECK") != nullptr;
+  return on;
+}
+static std::array<HashType, 10> row_rest() noexcept {
+  PipelineConfig c{};
+  populate_pipeline_config(c, GX_TRIANGLES, GX_VTXFMT0);
+  const auto& s = g_gxState;
+  std::array<HashType, 10> h{xxh3_hash(c), xxh3_hash_s(&s.colorRegs, sizeof(s.colorRegs), 1), xxh3_hash_s(&s.kcolors, sizeof(s.kcolors), 1), xxh3_hash_s(&s.ptTexMtxs, sizeof(s.ptTexMtxs), 1),
+                             xxh3_hash_s(&s.lights, sizeof(s.lights), 1), xxh3_hash_s(&s.fog, sizeof(s.fog), 1), xxh3_hash_s(&s.proj, sizeof(s.proj), 1), 0, 0, 0};
+  for (int i = 0; i < 4; ++i) {
+    h[7] = xxh3_hash_s(&s.colorChannelState[i].ambColor, 16, h[7]);
+    h[7] = xxh3_hash_s(&s.colorChannelState[i].matColor, 16, h[7]);
+    const auto lights = s.colorChannelState[i].lightMask.to_ulong();
+    h[8] = xxh3_hash_s(&lights, sizeof(lights), h[8]);
+  }
+  for (u32 i = 0; i < 8; ++i) h[9] = xxh3_hash_s(&s.loadedTextures[i].texObjId, sizeof(s.loadedTextures[i].texObjId), h[9]);
+  return h;
+}
+static void row_seen(const AuroraMesh& mesh) {
+  if (!rows_check()) return;
+  if (sRowSeen.size() > 6000) sRowSeen.erase(sRowSeen.begin(), sRowSeen.begin() + 3000);
+  sRowSeen.push_back({&mesh, g_gxState.pnMtx[std::min<u32>(g_gxState.currentPnMtx, MaxPnMtx - 1)], g_gxState.texMtxs, row_rest()});
+}
+static void row_compare(const AuroraMesh& mesh, const AuroraRow& row, u32 texCoords) {
+  static const AuroraRow* last = nullptr;
+  static uint64_t copies = 0, wrongRest = 0, missing = 0, rows = 0, reflecting = 0, compared = 0;
+  static size_t list = 0;
+  static float worst[3] = {};
+  list = last == &row ? list + 1 : 0;
+  last = &row;
+  const auto rest = row_rest();
+  static const float spoil = std::getenv("PRIME_ROWS_SPOIL") != nullptr ? 1.001f : 1.0f; // does the check notice?
+  static int told = 0, toldMissing = 0;
+  // The game drew list 0, 1, 2 of copy 0, then of copy 1 ...: how many lists there are shows in how often the first matrix comes.
+  const size_t n = sRowSeen.size();
+  size_t lists = 0;
+  for (size_t k = n; k > 0 && std::memcmp(&sRowSeen[k - 1].pn, &sRowSeen[n - 1].pn, sizeof(PnMtx)) == 0; --k) ++lists;
+  ++rows;
+  reflecting += texCoords != 0;
+  if (lists == 0 || list >= lists || n < lists * row.count) {
+    if (toldMissing++ < 6) std::printf("[rows] check: list %zu of %zu of a row of %u, only %zu draws before it\n", list, lists, row.count, n);
+    ++missing;
+    return;
+  }
+  const auto differ = [](const Mat3x4<float>& a, const float* b, int columns, float& most) {
+    const auto* f = reinterpret_cast<const float*>(&a);
+    float size = 1e-6f, off = 0;
+    for (int i = 0; i < 12; ++i) if (i % 4 < columns) { size = std::max(size, std::fabs(f[i])); off = std::max(off, std::fabs(f[i] - b[i])); }
+    most = std::max(most, off / size);
+  };
+  for (u32 i = 0; i < row.count; ++i) {
+    const auto& s = sRowSeen[n - lists * row.count + i * lists + list];
+    const float* m = row.data.data() + size_t{i} * 36;
+    ++copies;
+    if (s.mesh != &mesh) {
+      if (toldMissing++ < 6) std::printf("[rows] check: copy %u of %u, list %zu of %zu: another mesh\n", i, row.count, list, lists);
+      ++missing;
+      continue;
+    }
+    if (s.rest != rest) {
+      ++wrongRest;
+      if (told++ < 6) for (size_t k = 0; k < rest.size(); ++k) if (s.rest[k] != rest[k]) std::printf("[rows] check: copy %u of %u, list %zu: setting %zu differs\n", i, row.count, list, k);
+    }
+    differ(s.pn.pos, m, 4, worst[0]);
+    differ(s.pn.nrm, m + 12, 3, worst[1]);
+    for (u32 bits = texCoords; bits != 0; bits &= bits - 1) {
+      const u32 slot = (static_cast<u32>(g_gxState.tcgs[std::countr_zero(bits)].mtx) - GX_TEXMTX0) / 3;
+      if (slot < MaxTexMtx) { float x[12]; for (int k = 0; k < 12; ++k) x[k] = m[24 + k] * spoil; differ(s.tex[slot], x, 4, worst[2]); ++compared; }
+    }
+  }
+  if (rows % 300 == 0)
+    std::printf("[rows] check: %llu rows (%llu reflecting), %llu copies; not found %llu, other settings %llu; largest differences: position %.2g, normal %.2g, texture %.2g (%llu compared)\n", static_cast<unsigned long long>(rows), static_cast<unsigned long long>(reflecting),
+                static_cast<unsigned long long>(copies), static_cast<unsigned long long>(missing), static_cast<unsigned long long>(wrongRest), worst[0], worst[1], worst[2], static_cast<unsigned long long>(compared));
+}
+#endif
+
+static void draw_row(const AuroraMesh& mesh, const AuroraRow& row, u32 texCoords) {
+  ZoneScoped;
+  auto& s = g_gxState;
+  for (u32 bits = texCoords; bits != 0; bits &= bits - 1) {
+    const int i = std::countr_zero(bits);
+    if (static_cast<u32>(i) >= s.numTexGens || s.tcgs[i].mtx < GX_TEXMTX0 || s.tcgs[i].mtx > GX_TEXMTX9) texCoords &= ~(1u << i);
+  }
+#if !defined(__SWITCH__)
+  if (rows_check()) {
+    row_compare(mesh, row, texCoords);
+    return;
+  }
+#endif
+  const auto keptPn = s.pnMtx;
+  const auto keptTex = s.texMtxs;
+  const auto load = [&](u32 pn, u32 tex, u32 entry) {
+    const float* m = row.data.data() + size_t{entry} * 36;
+    std::memcpy(static_cast<void*>(&s.pnMtx[pn]), m, sizeof(PnMtx));
+    std::memcpy(static_cast<void*>(&s.texMtxs[tex]), m + 24, sizeof(Mat3x4<float>));
+  };
+  ++sRows.rows;
+  sRows.copies += row.count;
+
+  bool together = row.count >= 2 && mesh.vertexCount * kRowCopies <= 0xffff && calc_vtx_size(mesh.fmt) == mesh.vertexSize && s.cullMode != GX_CULL_ALL;
+  for (int i = GX_VA_PNMTXIDX; i <= GX_VA_TEX7MTXIDX; ++i) together &= s.vtxDesc[i] == GX_NONE;
+  for (u32 i = 0; i < s.numTexGens; ++i) { // a texture matrix that is the same for all copies would be overwritten
+    if ((texCoords >> i & 1) == 0 && s.tcgs[i].mtx != GX_IDENTITY) together = false;
+  }
+  if (together) {
+    const auto extra = [&](GXAttrType type) {
+      s.vtxDesc[GX_VA_PNMTXIDX] = type;
+      for (u32 bits = texCoords; bits != 0; bits &= bits - 1) s.vtxDesc[GX_VA_TEX0MTXIDX + std::countr_zero(bits)] = type;
+      s.clearVtxSizeCache();
+      s.dirty |= DirtyPipeline | DirtyUniform;
+    };
+    extra(GX_DIRECT);
+    static PipelineConfig config;
+    config = {};
+    populate_pipeline_config(config, GX_TRIANGLES, mesh.fmt);
+    auto& shape = row_shape(mesh, texCoords);
+    const size_t vtxBytes = shape.vertices.size(), idxBytes = shape.indices.size() * sizeof(u16);
+    together = gfx::pipeline_ready(gfx::pipeline_ref(config)) && gfx::draw_space_available(vtxBytes, idxBytes + 0x30000);
+    if (together) {
+      if (shape.sharedPicture != sPicture) {
+        shape.verts = gfx::push_verts(shape.vertices.data(), vtxBytes, 4);
+        shape.idx = gfx::push_indices(reinterpret_cast<const u8*>(shape.indices.data()), idxBytes, 4);
+        shape.sharedPicture = sPicture;
+      }
+      const u32 vertexSize = static_cast<u32>(vtxBytes / (mesh.vertexCount * kRowCopies));
+      for (u32 at = 0; at < row.count; at += kRowCopies) {
+        const u32 n = std::min(kRowCopies, row.count - at);
+        for (u32 i = 0; i < n; ++i) load(i, i, at + i);
+        s.dirty |= DirtyUniform;
+        const u32 vertices = n * mesh.vertexCount, indices = n * static_cast<u32>(mesh.indices.size());
+        push_gx_draw(GX_TRIANGLES, mesh.fmt, static_cast<u16>(vertices), shape.vertices.data(), {shape.verts.offset, vertices * vertexSize},
+                     {shape.idx.offset, indices * static_cast<u32>(sizeof(u16))}, indices);
+        ++sRows.draws;
+      }
+      sDrawCache.sharedShape = true;
+      set_last_mesh(nullptr);
+    }
+    extra(GX_NONE);
+  }
+  if (!together) {
+    const u32 pn = std::min<u32>(s.currentPnMtx, MaxPnMtx - 1);
+    for (u32 i = 0; i < row.count; ++i) {
+      load(pn, 0, i);
+      const auto tex = s.texMtxs[0];
+      s.texMtxs = keptTex;
+      for (u32 bits = texCoords; bits != 0; bits &= bits - 1) s.texMtxs[(static_cast<u32>(s.tcgs[std::countr_zero(bits)].mtx) - GX_TEXMTX0) / 3] = tex;
+      s.dirty |= DirtyUniform;
+      draw_mesh(mesh);
+      ++sRows.draws;
+    }
+    sRows.single += row.count;
+  }
+  s.pnMtx = keptPn;
+  s.texMtxs = keptTex;
+  s.dirty |= DirtyUniform;
+  if (sRows.last != sPicture) {
+    sRows.last = sPicture;
+    if (++sRows.pictures == 120) {
+      if (sRows.told++ < 40)
+        std::printf("[rows] 120 pictures with rows of copies: %llu each in %llu draws instead of %llu, %llu of them one by one\n", static_cast<unsigned long long>(sRows.copies / 120), static_cast<unsigned long long>(sRows.draws / 120),
+                    static_cast<unsigned long long>(sRows.copies / 120), static_cast<unsigned long long>(sRows.single / 120));
+      sRows.pictures = 0;
+      sRows.rows = sRows.copies = sRows.draws = sRows.single = 0;
+    }
+  }
+}
+
+#if !defined(__SWITCH__)
+// PRIME_SHORT_BENCH=1: draws like the ice spikes of the Rundas fight, in any room: three shapes of the picture with
+// different materials take turns 600 times, each time with other matrices. Best with PRIME_SHORT_DRAW=3.
+static void short_bench(const AuroraMesh& mesh) noexcept {
+  static const bool on = std::getenv("PRIME_SHORT_BENCH") != nullptr;
+  static bool busy = false;
+  static uint32_t done = 0;
+  static std::vector<std::pair<std::unique_ptr<GXState>, const AuroraMesh*>> parts;
+  static uint32_t partsPicture = 0;
+  if (!on || busy || done == sPicture || mesh.vertexCount > 200) return;
+  if (partsPicture != sPicture) {
+    for (auto& part : parts) AuroraMeshRelease(const_cast<AuroraMesh*>(part.second));
+    parts.clear();
+    partsPicture = sPicture;
+  }
+  if (!sDrawCache.shaderInfo.sampledTextures.any()) return;
+  static std::vector<gfx::PipelineRef> refs;
+  if (parts.empty()) refs.clear();
+  if (std::find(refs.begin(), refs.end(), sDrawCache.pipelineRef) != refs.end()) return;
+  refs.push_back(sDrawCache.pipelineRef);
+  const_cast<AuroraMesh&>(mesh).references.fetch_add(1);
+  parts.emplace_back(std::make_unique<GXState>(g_gxState), &mesh);
+  if (parts.size() < 3) return;
+  busy = true;
+  done = sPicture;
+  const auto kept = std::make_unique<GXState>(g_gxState);
+  for (int i = 0; i < 600; ++i) {
+    for (auto& [state, shape] : parts) {
+      g_gxState = *state;
+      g_gxState.dirty = DirtyPipeline | DirtyTextures | DirtyUniform;
+      reinterpret_cast<float*>(&g_gxState.pnMtx[std::min<u32>(g_gxState.currentPnMtx, MaxPnMtx - 1)].pos)[3] += static_cast<float>(i) * 0.001f;
+      draw_mesh(*shape);
+    }
+  }
+  g_gxState = *kept;
+  g_gxState.dirty = DirtyAll;
+  busy = false;
+}
+#endif
 
 void handle_aurora(ByteReader& reader) noexcept {
   ZoneScoped;
@@ -1381,8 +1952,21 @@ void handle_aurora(ByteReader& reader) noexcept {
     }
   } else if (subCmd == GX_AURORA_DRAW_MESH) {
     auto* mesh = reinterpret_cast<AuroraMesh*>(reader.read<u64>());
+#if !defined(__SWITCH__)
+    row_seen(*mesh);
+#endif
     draw_mesh(*mesh);
+#if !defined(__SWITCH__)
+    short_bench(*mesh);
+#endif
     AuroraMeshRelease(mesh);
+  } else if (subCmd == GX_AURORA_DRAW_ROW) {
+    auto* mesh = reinterpret_cast<AuroraMesh*>(reader.read<u64>());
+    auto* row = reinterpret_cast<AuroraRow*>(reader.read<u64>());
+    const u32 texCoords = reader.read<u32>();
+    draw_row(*mesh, *row, texCoords);
+    AuroraMeshRelease(mesh);
+    AuroraRowRelease(row);
   } else if (subCmd == GX_AURORA_DEBUG_GROUP_PUSH) {
     auto label = reader.read_string();
     gfx::push_debug_group(std::move(label));
@@ -1403,6 +1987,10 @@ void clear_draw_cache() noexcept {
   sDrawCache.uniformRange = {};
   sDrawCache.fogRange = {};
   sDrawCache.hasFogRange = false;
+  sDrawCache.sharedShape = false;
+  if (++sPicture == 0) {
+    sPicture = 1;
+  }
 }
 
 } // namespace aurora::gx::fifo

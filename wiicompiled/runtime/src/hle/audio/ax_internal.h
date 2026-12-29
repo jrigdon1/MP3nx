@@ -499,6 +499,11 @@ inline PBLayout PBLayoutForUCode(uint32_t crc) {
     }
 }
 
+// The program Prime 1's sound driver (MusyX) puts on the DSP: GameCube AX, 5 ms lists, its own voice layout.
+inline bool UCodeIsGameCubeAx(uint32_t crc) {
+    return crc == 0x3389a79eu;
+}
+
 inline bool UCodeUsesOldAxWiiCommands(uint32_t crc) {
     return crc == 0xfa450138u || crc == 0x7699af32u;
 }
@@ -534,7 +539,11 @@ public:
         m_yn1 = pb->adpcm.yn1;
         m_yn2 = pb->adpcm.yn2;
         m_reads_stopped = false;
+        m_loop_counter = nullptr;
     }
+
+    // GameCube AX counts the loops of a streamed voice; MusyX reads the count to see its first pass end.
+    void CountStreamLoops(uint16_t* counter) { m_loop_counter = counter; }
 
     int16_t ReadSample() {
         if (!m_pb || m_reads_stopped) {
@@ -594,6 +603,7 @@ public:
                     SetYn2(static_cast<int16_t>(m_pb->adpcm_loop_info.yn2));
                 } else {
                     SetYn2(m_yn2);
+                    if (m_loop_counter) ++*m_loop_counter;
                 }
             } else {
                 m_pb->running = 0;
@@ -638,6 +648,7 @@ private:
     }
 
     AXPBWii* m_pb = nullptr;
+    uint16_t* m_loop_counter = nullptr;
     uint32_t m_start = 0;
     uint32_t m_end = 0;
     uint32_t m_current = 0;

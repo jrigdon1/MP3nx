@@ -927,7 +927,27 @@ static bool WriteDisplayListBurst(const uint8_t* data, uint32_t sizeBytes) {
 
 static void FifoWriteBurstImpl(const uint8_t* data, uint32_t sizeBytes);
 
+// Big-endian bytes for the buffer the pipe is redirected to. What does not fit is dropped.
+[[gnu::noinline]] static void RedirectedWrite(const uint8_t* data, uint32_t sizeBytes) {
+    GxDisplayListState& r = g_pipeRedirect;
+    if (r.count + sizeBytes > r.size) return;
+    std::memcpy(Memory::GetPointer(r.writePtr, sizeBytes), data, sizeBytes);
+    r.writePtr += sizeBytes;
+    r.count += sizeBytes;
+}
+
+#if !defined(__SWITCH__)
+static void TraceBytes(const uint8_t* data, uint32_t n) { for (uint32_t i = 0; i < n; ++i) g_gxTrace(3, data[i], 0); }
+#endif
 [[gnu::always_inline]] static inline void FifoWrite(u32 val, uint32_t sizeBytes) {
+#if !defined(__SWITCH__)
+    if (g_gxTrace) { const uint8_t b[4] = {static_cast<uint8_t>(val >> 24), static_cast<uint8_t>(val >> 16), static_cast<uint8_t>(val >> 8), static_cast<uint8_t>(val)}; TraceBytes(b + 4 - sizeBytes, sizeBytes); if (g_gxDrop && !GxWorker::detail::t_onWorker) return; }
+#endif
+    if (g_pipeRedirect.active) [[unlikely]] {
+        const uint8_t bytes[4] = {static_cast<uint8_t>(val >> 24), static_cast<uint8_t>(val >> 16), static_cast<uint8_t>(val >> 8), static_cast<uint8_t>(val)};
+        RedirectedWrite(bytes + 4 - sizeBytes, sizeBytes);
+        return;
+    }
     // Beginning the frame comes first so the shadow sees the write in the order the worker does.
     const bool defer = GxWorker::ShouldDefer();
     if (defer) {
@@ -949,6 +969,12 @@ extern "C" void GX_HLE_FIFO_Write16(uint16_t val) { FifoWrite(static_cast<u32>(v
 extern "C" void GX_HLE_FIFO_Write8(uint8_t val) { FifoWrite(static_cast<u32>(val), 1); }
 
 extern "C" void GX_HLE_FIFO_WriteCommand(uint8_t command, uint32_t first, uint32_t second) {
+    if (g_pipeRedirect.active) [[unlikely]] {
+        FifoWrite(command, 1);
+        FifoWrite(first, 4);
+        FifoWrite(second, 4);
+        return;
+    }
 #if defined(RECOMP_GAME_PRIME3)
     // Nobody follows the stream here (gx_vtx_shadow.h), so a whole command goes to the worker in one step.
     if (GxWorker::ShouldDefer() && g_auroraFrameActive.load(std::memory_order_acquire) && !IsDisplayListActive()) {
@@ -975,6 +1001,13 @@ extern "C" void GX_HLE_FIFO_WriteCommand(uint8_t command, uint32_t first, uint32
 
 extern "C" void GX_HLE_FIFO_WriteBurst(const uint8_t* data, uint32_t sizeBytes) {
     if (data == nullptr || sizeBytes == 0) {
+        return;
+    }
+#if !defined(__SWITCH__)
+    if (g_gxTrace) { TraceBytes(data, sizeBytes); if (g_gxDrop && !GxWorker::detail::t_onWorker) return; }
+#endif
+    if (g_pipeRedirect.active) [[unlikely]] {
+        RedirectedWrite(data, sizeBytes);
         return;
     }
     // Beginning the frame comes first so the shadow sees the burst in the order the worker does.

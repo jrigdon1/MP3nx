@@ -7,9 +7,8 @@ through Aurora (GX on WebGPU/Dawn) on deko3d.
 **This repository and the kit contain no game code or data.** You need your own disc image. Do not share the files
 the builder makes from it.
 
-> **Project status:** build 58 is my last major update for now. Bigger changes will wait until a full decompilation of
-> the game is complete, so that I can optimize the port better. Until then I will only be doing bug fixes and smaller
-> patches.
+> Want all three games? [PrimeTrilogyNX](https://github.com/jrigdon1/PrimeTrilogyNX) does the same for the Metroid Prime
+> Trilogy disc. Since build 60 both use the same code for Prime 3.
 
 ## Using it
 
@@ -25,11 +24,17 @@ See `README.txt` in the kit for controls and settings.
 
 ## What works
 
-- Tested on a real Switch from the start through Bryyo and into SkyTown, at 720p and 30 fps. Later areas are not tested
-  yet.
+- Earlier builds were tested on a real Switch from the start through Bryyo and into SkyTown. Later areas are not tested
+  yet. Build 60 itself has only been tested in an emulator so far, see its release notes.
 - **Languages:** English, German, French, Spanish and Italian, from the text on your own USA disc (voices stay English).
-- **Port options** (press − and + together): language, Joy-Con motion, aiming speed, and a page that shows what every
-  button does.
+- **60 fps option.** It reaches 60 in most places; heavy fights drop below it. Off is a steady 30.
+- **Faster in heavy scenes:** effects, the loop over a room's objects, room drawing, animated bodies and parts of the
+  sound are native code now.
+- **Port options** (press − and + together): language, 60 fps, Show FPS, texture pack, Joy-Con motion, aiming speed, and
+  a page that shows what every button does.
+- **Button prompts** show the Switch's buttons for the way you play: handheld, separate Joy-Cons or a controller.
+- **Texture packs** with Dolphin file names, see below.
+- **Shader cache** included (compiled shaders, no game files), for fewer stutters.
 - **Motion controls** with separate Joy-Cons: point the right one to aim and turn as on the Wii, flick and pull for the
   Morph Ball jump and the Grapple Lasso. Handheld mode and controllers use a dual-stick layout.
 - **Miis from your Switch** on the Mii screen and the save slots, see below.
@@ -43,13 +48,14 @@ before the six that are built into the game.
 
 ### Texture packs
 
-Not implemented: larger images cost too much performance and memory on the Switch.
+Put the files (`.dds` or `.png`, named as in the Dolphin emulator) into `switch/prime3/textures/prime3` on the SD card and
+turn on "Texture pack" in the port options. DDS with mipmaps (BC1, BC3 or BC7) loads fastest. No pack is included.
 
 ### Known issues
 
-- Short stutters the first time each new shader or area is seen.
-- Big fights can drop below 30 fps, and sound can drop out briefly there.
-- The prompts on the screen still show the Wii's buttons.
+- A short stutter can still happen the first time a new area is seen.
+- Big fights can still drop below 30 fps.
+- Pictures and texts for levers still show the Wii Remote.
 
 ## Source layout
 
