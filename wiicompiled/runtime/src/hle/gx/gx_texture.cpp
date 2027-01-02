@@ -804,20 +804,25 @@ extern "C" void GX__InitTlutObj_80170f80(uint32_t oa, uint32_t da, uint32_t f, u
 }
 PPC_NATIVE_OVERRIDE_VOID(80170f80, GX__InitTlutObj_80170f80, (uint32_t oa, uint32_t da, uint32_t f, uint32_t e), (oa, da, f, e));
 
-static void LoadTlutImpl(uint32_t oa, uint32_t tl, const std::vector<uint8_t>& palette) { std::lock_guard<std::mutex> guard(g_tlutObjMutex); if (tl >= kMaxTluts) { RT_LOGF(RT_TAG_GX, "GXLoadTlut: invalid TLUT index %u (oa=0x%08X)\n", tl, oa); return; } auto metaIt = g_TlutObjMeta.find(oa); if (metaIt != g_TlutObjMeta.end() && metaIt->second.dirty) { if (ValidateTlutData(oa, metaIt->second)) { GXTlutObj* rebuild = CreateHostTlutObj(oa); GXInitTlutObj(rebuild, GuestToHostPtr(metaIt->second.dataAddr), (GXTlutFmt)metaIt->second.format, metaIt->second.entries); MarkHostTlutObjConstructed(oa); } metaIt->second.dirty = false; } GXTlutObj* obj = GetHostTlutObj(oa); AuroraLoadTlutCopy(obj, tl, palette.data(), static_cast<uint32_t>(palette.size())); }
+static void LoadTlutImpl(uint32_t oa, uint32_t tl, const uint8_t* palette, uint32_t paletteSize) { std::lock_guard<std::mutex> guard(g_tlutObjMutex); if (tl >= kMaxTluts) { RT_LOGF(RT_TAG_GX, "GXLoadTlut: invalid TLUT index %u (oa=0x%08X)\n", tl, oa); return; } auto metaIt = g_TlutObjMeta.find(oa); if (metaIt != g_TlutObjMeta.end() && metaIt->second.dirty) { if (ValidateTlutData(oa, metaIt->second)) { GXTlutObj* rebuild = CreateHostTlutObj(oa); GXInitTlutObj(rebuild, GuestToHostPtr(metaIt->second.dataAddr), (GXTlutFmt)metaIt->second.format, metaIt->second.entries); MarkHostTlutObjConstructed(oa); } metaIt->second.dirty = false; } GXTlutObj* obj = GetHostTlutObj(oa); AuroraLoadTlutCopy(obj, tl, palette, paletteSize); }
 
 extern "C" void GX__LoadTlut_80170fa8(uint32_t oa, uint32_t tl) {
     std::vector<uint8_t> palette;
+    struct Small { uint8_t bytes[32]; } small; // sixteen colours, the usual size: travels in the record itself
+    bool isSmall = false;
     {
         std::lock_guard<std::mutex> guard(s_tlutCallInfoMutex);
         const auto it = s_tlutCallInfo.find(oa);
         if (it != s_tlutCallInfo.end() && it->second.bytes != 0 && it->second.dataAddr != 0 &&
             Memory::Contains(it->second.dataAddr, it->second.bytes)) {
             const auto* src = static_cast<const uint8_t*>(GuestToHostPtr(it->second.dataAddr));
-            palette.assign(src, src + it->second.bytes);
+            isSmall = it->second.bytes == sizeof(small.bytes);
+            if (isSmall) std::memcpy(small.bytes, src, sizeof(small.bytes));
+            else palette.assign(src, src + it->second.bytes);
         }
     }
-    GxWorker::Run([oa, tl, palette = std::move(palette)] { LoadTlutImpl(oa, tl, palette); });
+    if (isSmall) GxWorker::Run([oa, tl, small] { LoadTlutImpl(oa, tl, small.bytes, sizeof(small.bytes)); });
+    else GxWorker::Run([oa, tl, palette = std::move(palette)] { LoadTlutImpl(oa, tl, palette.data(), static_cast<uint32_t>(palette.size())); });
     try { uint32_t gd = Memory::Read32(kGXDataPtrAddr); if (gd) Memory::Write16(gd + 2, 0); } catch (...) {}
 }
 PPC_NATIVE_OVERRIDE_VOID(80170fa8, GX__LoadTlut_80170fa8, (uint32_t oa, uint32_t tl), (oa, tl));

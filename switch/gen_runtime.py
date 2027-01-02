@@ -3,16 +3,18 @@
 import re,os,sys,collections,glob,subprocess
 G=sys.argv[1] # fe, mp1, mp2 or mp3; prime3: the standalone Prime 3
 FOLDER='prime3' if G=='prime3' else 'primetrilogy'
-OWN=' -DPRIME_FOLDER=\\"prime3\\" -DPRIME_STANDALONE' if G=='prime3' else ''
+OWN=' -DPRIME_FOLDER=\\"prime3\\" -DPRIME_STANDALONE -DPRIME_VERSION=\\"'+open('D:/mptrilogy/switch/version_prime3.txt').read().strip()+'\\"' if G=='prime3' else ''
 BUILD=open('D:/mptrilogy/switch/build'+('_prime3' if G=='prime3' else '')+'.txt').read().strip()
 R='D:/mp3recomp' # tools and libraries of the Prime 3 port, read only
-T='D:/mptrilogy';B=f'{T}/tmp/build_{G}';N=f'{T}/tmp/nxrt_{G}';os.makedirs(N,exist_ok=True)
+T='D:/mptrilogy';B=f'{T}/tmp/build_{G}';SUF=os.environ.get('NXSUF','');N=f'{T}/tmp/nxrt_{G}{SUF}';os.makedirs(N,exist_ok=True)
 src=open(T+'/switch/gen_ninja.py').read();ns={}
 exec(src[:src.index("T='D:/mptrilogy'")],ns);base=ns['base']
 t=open(B+'/build.ninja').read();n=collections.Counter()
 o=[f'cxx = {R}/tools/llvm-mingw/bin/clang++.exe',f'cc = {R}/tools/llvm-mingw/bin/clang.exe',
  'rule cxx','  command = $cxx '+base+' -std=gnu++20 -O2 -fno-strict-aliasing -fno-fast-math -ffp-contract=off -w -ferror-limit=6 $d $i -MD -MF $out.d -c $in -o $out','  depfile = $out.d','  deps = gcc',
  'rule cc','  command = $cc '+base.replace('-stdlib=libstdc++','')+' -O2 -w -ferror-limit=6 $d $i -MD -MF $out.d -c $in -o $out','  depfile = $out.d','  deps = gcc']
+PROF=os.environ.get('PGO','') # recording for our own code, runtime and aurora (switch/pgo_all.py, pgo_fit.py)
+if PROF: o[3]=o[3].replace(' -w ',f' -w -fprofile-instr-use={PROF} ',1);assert 'instr-use' in o[3]
 objs=[]
 # The pinned Dawn (switch/dawn_config.sh) in place of the PC's prebuilt one, and the folder of the deko3d layer
 DW=R+'/KartPadNX/ref/dawn';DWI=f'-isystem {R}/tmp/nxdawn/gen/include -isystem {DW}/include -I{T}/switch/deko'
@@ -56,7 +58,7 @@ for f in glob.glob(SDL+'/src/**/*.c',recursive=True):
     o+=[f'build {ob}: cc {f.replace(":","$:")}','  d = -DSDL_PLATFORM_PRIVATE -DSDL_PLATFORM_PRIVATE_NAME=\\"Switch\\" -include sdl_switch.h -DSDL_STATIC_LIB -DHAVE_PTHREAD_H',f'  i = -I{T}/switch/sdlcfg -I{SDL}/include -I{SDL}/include/build_config -I{SDL}/src']
 for f in glob.glob(T+'/switch/src/*.c*'):
     f=f.replace('\\','/');ob='o/switch/'+os.path.basename(f)+'.o';objs.append(ob)
-    o+=[f"build {ob}: {'cc' if f.endswith('.c') else 'cxx'} {f.replace(':','$:')}",f'  d = -DPRIME_PROGRAM=\\"{G}\\" -DPRIME_BUILD=\\"{BUILD}\\"{OWN}',f'  i = -I{B}/_deps/dawn_prebuilt-src/include -I{B}/_deps/tracy-src/public']
+    o+=[f"build {ob}: {'cc' if f.endswith('.c') else 'cxx'} {f.replace(':','$:')}",f'  d = -DPRIME_PROGRAM=\\"{G}\\" -DPRIME_BUILD=\\"{BUILD}\\"{OWN}',f'  i = -I{B}/_deps/dawn_prebuilt-src/include -I{B}/_deps/tracy-src/public -I{B}/_deps/zlib-build']
 # The picture: switch/deko (deko3d under the WebGPU calls), uam (GLSL to GPU code) and the layer's own small shaders
 DK=T+'/switch/deko';U=R+'/KartPadNX/switch/uam';DD=N+'/dksh';os.makedirs(DD,exist_ok=True)
 for g in sorted(glob.glob(DK+'/shaders/*.glsl')):

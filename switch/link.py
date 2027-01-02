@@ -3,14 +3,14 @@
 import glob,os,re,subprocess,sys
 sys.path.insert(0,'D:/mp3recomp/KartPadNX/aio/pipeline');import nxtools
 from pathlib import Path
-GAME=sys.argv[1];T='D:/mptrilogy';NAME={'fe':'trilogy_menu','mp1':'prime1','mp2':'prime2','mp3':'prime3','prime3':'prime3'}[GAME];TITLE={'fe':'Metroid Prime: Trilogy','mp1':'Metroid Prime','mp2':'Metroid Prime 2: Echoes','mp3':'Metroid Prime 3: Corruption','prime3':'Metroid Prime 3: Corruption'}[GAME]
-R='D:/mp3recomp';DK='C:/devkitPro';OUT=f'{T}/tmp/nxout_{GAME}';os.makedirs(OUT,exist_ok=True)
+GAME=sys.argv[1];SUF=os.environ.get('NXSUF','');T='D:/mptrilogy';NAME={'fe':'trilogy_menu','mp1':'prime1','mp2':'prime2','mp3':'prime3','prime3':'prime3'}[GAME];TITLE={'fe':'Metroid Prime: Trilogy','mp1':'Metroid Prime','mp2':'Metroid Prime 2: Echoes','mp3':'Metroid Prime 3: Corruption','prime3':'Metroid Prime 3: Corruption'}[GAME]
+R='D:/mp3recomp';DK='C:/devkitPro';OUT=f'{T}/tmp/nxout_{GAME}{SUF}';os.makedirs(OUT,exist_ok=True)
 LL=R+'/tools/llvm-mingw/bin'
 v=os.path.basename(sorted(glob.glob(DK+'/devkitA64/lib/gcc/aarch64-none-elf/*'))[-1])
 G=f'{DK}/devkitA64/lib/gcc/aarch64-none-elf/{v}/pic';C=f'{DK}/devkitA64/aarch64-none-elf/lib/pic'
 nxtools.lld_linker_script(DK+'/libnx/switch.ld',OUT+'/switch.ld')
 name=nxtools.module_name_object(NAME,OUT,LL+'/clang.exe')
-game=sorted(glob.glob(f'{T}/tmp/nxbuild_{GAME}'+'/base_*/*.o'));rt=[f'{T}/tmp/nxrt_{GAME}/'+l for l in open(f'{T}/tmp/nxrt_{GAME}/objs.txt').read().split()]
+game=sorted(glob.glob(f'{T}/tmp/nxbuild_{GAME}{SUF}'+'/base_*/*.o'));rt=[f'{T}/tmp/nxrt_{GAME}{SUF}/'+l for l in open(f'{T}/tmp/nxrt_{GAME}{SUF}/objs.txt').read().split()]
 # Third-party code goes in as one archive, so only what is used is linked; our own objects all go in (registrations).
 dep=[o for o in rt if re.search(r'/o/(_deps|sdl|uam)|sqlite3|cryptopp|zstd|xxhash',o)];own=[o for o in rt if o not in set(dep)]
 lib=OUT+'/libdeps.a'

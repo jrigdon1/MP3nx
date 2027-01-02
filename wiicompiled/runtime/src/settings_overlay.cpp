@@ -1939,7 +1939,7 @@ void DrawPortMenu() {
     const ImGuiViewport* view = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(view->Pos, ImGuiCond_Always);
     ImGui::SetNextWindowSize(view->Size, ImGuiCond_Always);
-    ImGui::SetNextWindowBgAlpha(0.88f);
+    ImGui::SetNextWindowBgAlpha(m.page == 2 ? 0.96f : 0.88f);
     if (ImGui::Begin("Prime 3 options", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings |
                                                    ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav)) {
         ImGui::SetWindowFontScale(1.0f); // the last picture's scale is still set
@@ -1979,6 +1979,22 @@ void DrawPortMenu() {
             }
             text(w * 0.12f, 550, 1.6f, restart && m.row == 0 ? ImVec4(1.0f, 0.78f, 0.3f, 1.0f) : plain, help[m.row]);
             text(w * 0.12f, 620, 1.6f, dim, "Up / down: choose    Left / right: change    A: OK    B: back    The game keeps running.");
+        } else if (m.page == 2) {
+            using PortUpdate::State;
+            const PortUpdate::Shown s = PortUpdate::Get();
+            const bool busy = PortUpdate::Busy();
+            text(w * 0.12f, 120, 3.4f, bright, "Check for Update");
+            text(w * 0.12f, 260, 2.4f, s.state == State::Failed ? ImVec4(1.0f, 0.78f, 0.3f, 1.0f) : bright, m.stopping ? "Stopping..." : s.text);
+            ImGui::PushTextWrapPos(w * 0.88f);
+            text(w * 0.12f, 320, 1.7f, plain, m.stopping ? "" : s.detail);
+            ImGui::PopTextWrapPos();
+            if (s.part >= 0.0f) {
+                ImDrawList* draw = ImGui::GetWindowDrawList();
+                const ImVec2 at(view->Pos.x + w * 0.12f, view->Pos.y + 420 * u), to(view->Pos.x + w * 0.88f, view->Pos.y + 440 * u);
+                draw->AddRectFilled(at, to, IM_COL32(60, 75, 90, 255));
+                draw->AddRectFilled(at, ImVec2(at.x + (to.x - at.x) * std::clamp(s.part, 0.0f, 1.0f), to.y), IM_COL32(140, 224, 255, 255));
+            }
+            text(w * 0.12f, 620, 1.6f, dim, busy ? "B: stop" : s.state == State::Offer ? "A: load them    B: not now" : s.state == State::Failed ? "A: try again    B: back" : "A / B: back");
         } else {
             const int shown = m.shownLayout;
             text(w * 0.08f, 40, 2.8f, bright, shown == 0 ? "Buttons: handheld" : shown == 1 ? "Buttons: separate Joy-Cons, motion on" : "Buttons: controller");
@@ -2297,3 +2313,16 @@ void NotifyStrapInputAccepted() noexcept {
 
 void AdvancePresentedFrame() noexcept { ++g_presentedFrame; }
 } // namespace settings_overlay
+
+#if defined(RECOMP_GAME_PRIME3)
+#if !defined(__SWITCH__) // switch/src/update_switch.cpp
+namespace PortUpdate {
+bool Exists() { return false; }
+bool Busy() { return false; }
+void Begin() {}
+void Accept() {}
+void Stop() {}
+Shown Get() { return {State::Failed, "", "", -1.0f}; }
+}
+#endif
+#endif

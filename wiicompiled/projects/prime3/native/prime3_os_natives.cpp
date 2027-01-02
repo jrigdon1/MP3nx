@@ -20,6 +20,9 @@
 extern "C" void Prime3_FastPicture(double workMs); // runtime/src/hle/prime3_fast.cpp
 #include "port_menu.h"
 #include <set>
+#include <array>
+#include <atomic>
+#include <random>
 #include <chrono>
 #include <algorithm>
 #include <cstdint>
@@ -77,6 +80,7 @@ PPC_NATIVE_OVERRIDE(805395F0, P3_WPADGetStatus, uint32_t, (), ());
 // Counter 0x8067DEC8 is r13-0x22F8, state 0x8067DECC.
 bool P3_DeliverGpuEvents(CpuContext* ctx); // prime3_gx_natives.cpp
 uint32_t VI_HLE_RetraceCount();
+double VI_HLE_TakeHeldMs();
 #if defined(__SWITCH__)
 extern "C" int kartpad_opt(const char* key, int fallback);
 extern "C" void prime_switch_picture_sixty(int on, float workMs);
@@ -223,6 +227,87 @@ struct LateFrames {
 };
 }
 
+// One picture ahead (on by default, perf.cfg `picture_ahead 0` = off; PC: off, PRIME_AHEAD=1 = on; only with the 60 fps option). The game waits at a frame end until the
+// former picture is on the screen, although its drawing is done. In heavy scenes that wait is skipped: the former picture counts
+// as shown once the GPU has reached its breakpoint, by running the game's two retrace callbacks at once. Never more than one
+// picture ahead of the retraces, so the game cannot run faster than the screen, and light scenes keep their short delay.
+#if !defined(__SWITCH__)
+extern std::atomic<int> g_testDrawLagUs; // prime3_gx_natives.cpp
+#endif
+namespace {
+struct PictureAhead {
+    uint32_t slot = 0, early = 0, pictures = 0, late = 0; double work = 0, waited = 0, average = 0; std::chrono::steady_clock::time_point since{};
+    bool heavy = false; uint32_t changes = 0;
+    static bool On() {
+#if defined(__SWITCH__)
+        static const bool on = kartpad_opt("picture_ahead", 1) != 0;
+        return on && PortMenu::Get().fps60 != 0;
+#else
+        static const bool on = [] { const char* v = std::getenv("PRIME_AHEAD"); return v && v[0] == '1'; }();
+        return on;
+#endif
+    }
+    // At a frame end, once the GPU is done with the former picture.
+    void Try(CpuContext* ctx) {
+        constexpr uint32_t kCount = 0x8067DEC8u, kState = 0x8067DECCu;
+        if (!On() || !heavy || Memory::Read32(kCount) != 1 || Memory::Read32(kState) != 1) return;
+        const uint32_t now = VI_HLE_RetraceCount(), shown = std::max(slot + 1, now + 1);
+        if (shown > now + 1) return; // one is waiting for the screen already
+        slot = shown;
+        ++early;
+        CpuContext saved = *ctx;
+        InvokeIndirectCpu(0x803E9848u, ctx); // before the retrace: the finished picture is the next to be shown
+        InvokeIndirectCpu(0x803E9968u, ctx); // after it: counts it down
+        *ctx = saved;
+    }
+    void Add(double workMs, double waitMs, uint32_t retraces) {
+        average += (std::min(workMs, 40.0) - average) * 0.05;
+        const bool was = heavy;
+        heavy = average >= (heavy ? 12.0 : 14.0); // a gap between on and off: every change costs a picture
+        changes += heavy != was;
+#if !defined(__SWITCH__)
+        static const bool log = std::getenv("PRIME_BURN") != nullptr;
+        if (!log) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (pictures == 0) since = now;
+        ++pictures; work += workMs; waited += waitMs; late += retraces > 1;
+        if (pictures == 301) {
+            std::fprintf(stderr, "[ahead] %s: %.1f pictures a second, work %.1f ms, waited %.1f ms, %u of 300 late, %u shown early\n", On() ? "on" : "off",
+                         300 * 1000.0 / std::chrono::duration<double, std::milli>(now - since).count(), work / pictures, waited / pictures, late, early);
+            pictures = late = early = 0; work = waited = 0;
+        }
+#else
+        ++pictures; work += workMs; waited += waitMs; late += retraces > 1;
+        if (pictures == 600) { // for the log: only when it did something
+            if (early) std::printf("[ahead] of 600 pictures %u shown early, %u late; work %.1f ms, waited %.1f ms; switched %u times\n", early, late, work / 600, waited / 600, changes);
+            pictures = late = early = changes = 0; work = waited = 0;
+        }
+#endif
+    }
+} g_ahead;
+#if !defined(__SWITCH__)
+// PC test, PRIME_BURN=picture,step,spread,lag (ms): as slow as the console: every picture takes `picture` plus `step` for each
+// 1/60 s gone by, with a slowly changing extra; the drawing threads are `lag` ms behind.
+void Burn(std::chrono::steady_clock::time_point left) {
+    static const auto v = [] { std::array<double, 4> a{}; if (const char* e = std::getenv("PRIME_BURN")) std::sscanf(e, "%lf,%lf,%lf,%lf", &a[0], &a[1], &a[2], &a[3]); return a; }();
+    if (v[0] <= 0) return;
+    static const double only = [] { const char* e = std::getenv("PRIME_BURN_FOR"); return e ? std::atof(e) : 0.0; }(); // seconds, then light
+    static const auto first = std::chrono::steady_clock::now();
+    if (only > 0 && std::chrono::duration<double>(std::chrono::steady_clock::now() - first).count() > only) { g_testDrawLagUs = 0; return; }
+    g_testDrawLagUs = static_cast<int>(v[3] * 1000);
+    using Clock = std::chrono::steady_clock;
+    static std::minstd_rand dice(7); static std::normal_distribution<double> normal;
+    static double owed = 0, extra = 0; static Clock::time_point begun = Clock::now();
+    owed += std::min(200.0, std::chrono::duration<double, std::milli>(left - begun).count()); begun = left;
+    int steps = 0;
+    while (owed >= 1000.0 / 60) { owed -= 1000.0 / 60; ++steps; }
+    extra = 0.97 * extra + normal(dice) * v[2] * 0.24;
+    const auto until = left + std::chrono::microseconds(static_cast<int64_t>(1000 * std::max(3.0, v[0] + v[1] * steps + extra + normal(dice) * v[2] * 0.5)));
+    while (Clock::now() < until) {}
+}
+#endif
+}
+
 extern "C" void Prime3_FrameEnd_803e9f78(CpuContext* ctx)
 {
     Prime3_LookFrame();
@@ -230,7 +315,9 @@ extern "C" void Prime3_FrameEnd_803e9f78(CpuContext* ctx)
 #if defined(__SWITCH__)
     // Test aid, perf.cfg `test_slow N`: every picture takes N ms longer, as in a scene that is too heavy.
     static const int testSlow = kartpad_opt("test_slow", 0);
-    if (testSlow > 0) {
+    static const int testSlowFor = kartpad_opt("test_slow_for", 0); // only for the first N seconds
+    static const auto testBegun = std::chrono::steady_clock::now();
+    if (testSlow > 0 && (testSlowFor == 0 || std::chrono::steady_clock::now() - testBegun < std::chrono::seconds(testSlowFor))) {
         const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(testSlow);
         while (std::chrono::steady_clock::now() < until) {}
     }
@@ -252,14 +339,24 @@ extern "C" void Prime3_FrameEnd_803e9f78(CpuContext* ctx)
     // Where a long frame end goes (Switch pauses, build 22): time in the GPU callbacks, retraces, audio, the guest
     // threads run by the yield and sleeping, and when the GX breakpoint was reached.
     using Clock = std::chrono::steady_clock;
+    static Clock::time_point left = Clock::now(); // when the last frame end was left
+#if !defined(__SWITCH__)
+    Burn(left);
+#endif
     const auto t0 = Clock::now();
     double msDeliver = 0, msRetrace = 0, msAudio = 0, msYield = 0, msSleep = 0, msLongestYield = 0, msBusyUntil = -1;
     int passes = 0;
     const uint32_t retraceStart = VI_HLE_RetraceCount();
     const int32_t counterStart = static_cast<int32_t>(Memory::Read32(0x8067DEC8u));
     auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    static Clock::time_point left = t0; // when the last frame end was left
-    const double workMs = ms(left, t0);
+    // Without the time the runtime held the game for the screen at a present: with a picture ahead the wait lies there, and counted
+    // as work it kept picture_ahead on in light scenes (log 17: 599 of 600 pictures, real work 7 ms).
+    double held = VI_HLE_TakeHeldMs();
+#if !defined(__SWITCH__)
+    static const bool asBefore = std::getenv("PRIME_COUNT_HELD") != nullptr; // test: as before
+    if (asBefore) held = 0;
+#endif
+    const double workMs = std::max(0.0, ms(left, t0) - held);
     auto pass = [&](bool sleep) -> bool {
         auto a = Clock::now();
         if (sleep) { std::this_thread::sleep_for(std::chrono::milliseconds(1)); auto b = Clock::now(); msSleep += ms(a, b); a = b; }
@@ -276,6 +373,7 @@ extern "C" void Prime3_FrameEnd_803e9f78(CpuContext* ctx)
         return busy;
     };
     bool gpuBusy = pass(false);
+    if (!gpuBusy) g_ahead.Try(ctx);
     // Up to 100 passes for the retrace that counts the frame down, counted from when the GPU reached the
     // breakpoint (at most 1000 while it is still busy). The limit used to be re-read each pass, so a breakpoint
     // reached after pass 100 ended the wait at once: no retrace counted the frame, the game spun on to its 250 ms
@@ -283,7 +381,7 @@ extern "C" void Prime3_FrameEnd_803e9f78(CpuContext* ctx)
     for (int i = 0, idle = gpuBusy ? 0 : 1;
          i < 1000 && idle <= 100 && static_cast<int32_t>(Memory::Read32(0x8067DEC8u)) > 0; ++i) {
         gpuBusy = pass(true);
-        if (!gpuBusy) ++idle;
+        if (!gpuBusy) { ++idle; g_ahead.Try(ctx); }
     }
     if (const double total = ms(t0, Clock::now()); total > 100) {
         static int lines = 0;
@@ -300,6 +398,7 @@ extern "C" void Prime3_FrameEnd_803e9f78(CpuContext* ctx)
     static LateFrames lateFrames;
     lateFrames.Add(workMs, msBusyUntil < 0 ? ms(t0, Clock::now()) : msBusyUntil, VI_HLE_RetraceCount() - last);
     Prime3_FastPicture(workMs);
+    g_ahead.Add(workMs, ms(t0, Clock::now()), VI_HLE_RetraceCount() - last);
     const uint32_t retraces = even.Next(VI_HLE_RetraceCount() - last, workMs);
     for (int i = 0; i < 40 && VI_HLE_RetraceCount() - last < retraces; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -309,6 +408,7 @@ extern "C" void Prime3_FrameEnd_803e9f78(CpuContext* ctx)
         yieldThread(ctx);
     }
     last = VI_HLE_RetraceCount();
+    VI_HLE_TakeHeldMs();
     left = Clock::now();
     frameEnd(ctx);
 }

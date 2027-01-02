@@ -45,6 +45,7 @@ extern "C" int kartpad_opt(const char* key, int fallback);
 #include <cmath>
 #include "memory.h"
 #include <cstdio>
+#include <string>
 #include <cstdlib>
 #include <filesystem>
 #include <utility>
@@ -278,7 +279,8 @@ Controls FromPad(const PadInput& raw, const PadSettings& given, State& s, float 
     // Turning the right one points like the Wii Remote (build 57): the reticle goes where it points and the game itself turns the
     // view when it nears an edge. There is no sensor bar, so the middle is where the player says it is.
     const bool joyLayout = !handheldLayout && settings.buttons == 0 && in.joyCons && PortMenu::Get().motion != 0;
-    in.down = PortMenu::Update(raw.down, raw.lx, raw.ly, handheldLayout ? 0 : joyLayout ? 1 : 2,
+    if ((raw.down & 0x10000000u) != 0) { s.cursorX = raw.lx; s.cursorY = raw.ly; in.lx = in.ly = 0.0f; } // test (pad_live): the pointer goes there
+    in.down = PortMenu::Update(raw.down & 0xFFFFFFFu, in.lx, in.ly, handheldLayout ? 0 : joyLayout ? 1 : 2,
                                {kMinus, kPlus, kA, kB, kUp, kDown, kLeft, kRight}, dt, menuOwns);
     if (menuOwns) {
         in = {};
@@ -573,9 +575,17 @@ bool PadScript(PadInput& in) {
         const int64_t ms = StickLook::NowMs();
         if (ms - look > 50) {
             look = ms;
+#if defined(__SWITCH__) // the emulator gives no new time for a changed file: compare what is in it
+            static std::string before;
+            char text[1024];
+            size_t n = 0;
+            if (FILE* f = std::fopen(live, "r")) { n = std::fread(text, 1, sizeof text, f); std::fclose(f); }
+            if (n != 0 && before != std::string(text, n)) { before.assign(text, n); now = load(live); since = ms; std::printf("[pad] live: %d lines\n", int(now.size())); }
+#else
             std::error_code error;
             const auto changed = std::filesystem::last_write_time(live, error);
             if (!error && changed != seen) { seen = changed; now = load(live); since = ms; }
+#endif
         }
         if (now.empty()) return false;
         for (const Line& l : now)
@@ -814,6 +824,31 @@ bool Enabled() {
     return RuntimeConfigFile::EmulatedWiiRemoteEnabled(!RECOMP_GAME_IS_MKW);
 }
 
+#if !defined(__SWITCH__)
+// Test aid: PRIME_VIRTUAL_PAD="lx ly rx ry" connects a controller that SDL plays itself, with the sticks held like that for
+// two seconds out of four, so that the whole way from a real one is used.
+void TestPad() {
+    static const char* const text = std::getenv("PRIME_VIRTUAL_PAD");
+    if (text == nullptr) return;
+    static float v[4]{};
+    static SDL_Joystick* const stick = [] {
+        std::sscanf(text, "%f %f %f %f", &v[0], &v[1], &v[2], &v[3]);
+        SDL_VirtualJoystickDesc d;
+        SDL_INIT_INTERFACE(&d);
+        d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+        d.naxes = SDL_GAMEPAD_AXIS_COUNT;
+        d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+        d.name = "Test pad";
+        const SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
+        std::printf("[pad] test pad %u %s\n", id, id == 0 ? SDL_GetError() : "");
+        return id == 0 ? nullptr : SDL_OpenJoystick(id);
+    }();
+    if (stick == nullptr) return;
+    const bool on = (StickLook::NowMs() / 2000) % 2 == 0;
+    for (int i = 0; i < 4; ++i) SDL_SetJoystickVirtualAxis(stick, i, on ? static_cast<Sint16>(v[i] * 32767.0f) : 0);
+}
+#endif
+
 static Controls SampleSources() {
     State& s = Get();
     const auto now = Clock::now();
@@ -840,6 +875,15 @@ static Controls SampleSources() {
 #if defined(__SWITCH__)
     if (!InputBindings::InputBlocked()) return SampleSwitch(s, dt);
 #endif
+#if !defined(__SWITCH__)
+    // With the mouse as the controls (PRIME_STICK_LOOK), a click keeps it in the window, or a shot while turning could land on
+    // the desktop. Esc (the settings) lets it go.
+    static SDL_Window* grabbed = nullptr;
+    if (grabbed != nullptr && InputBindings::InputBlocked()) {
+        SDL_SetWindowMouseGrab(grabbed, false);
+        grabbed = nullptr;
+    }
+#endif
     if (InputBindings::InputBlocked()) {
         c.pointerX = s.cursorX;
         c.pointerY = s.cursorY;
@@ -850,6 +894,52 @@ static Controls SampleSources() {
     int keyCount = 0;
     const bool* keys = SDL_GetKeyboardState(&keyCount);
     const auto key = [&](SDL_Scancode code) { return keys != nullptr && code < keyCount && keys[code]; };
+#if !defined(__SWITCH__)
+    // PRIME_STICK_LOOK on the PC: a controller plays as on the Switch, by the places of the buttons (A is the right one).
+    // Whoever uses the mouse or the keyboard instead gets the pointer, which turns the view at the edges.
+    if (wantsLook) {
+        TestPad();
+        static bool usePad = true;
+        float unusedX = 0.0f, unusedY = 0.0f;
+        PadInput in;
+        if (pad != nullptr) {
+            static constexpr std::pair<SDL_GamepadButton, uint32_t> kButtons[] = {
+                {SDL_GAMEPAD_BUTTON_EAST, kA}, {SDL_GAMEPAD_BUTTON_SOUTH, kB}, {SDL_GAMEPAD_BUTTON_NORTH, kX}, {SDL_GAMEPAD_BUTTON_WEST, kY},
+                {SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, kL}, {SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, kR}, {SDL_GAMEPAD_BUTTON_START, kPlus},
+                {SDL_GAMEPAD_BUTTON_BACK, kMinus}, {SDL_GAMEPAD_BUTTON_LEFT_STICK, kLeftPress}, {SDL_GAMEPAD_BUTTON_RIGHT_STICK, kRightPress},
+                {SDL_GAMEPAD_BUTTON_DPAD_UP, kUp}, {SDL_GAMEPAD_BUTTON_DPAD_DOWN, kDown}, {SDL_GAMEPAD_BUTTON_DPAD_LEFT, kLeft},
+                {SDL_GAMEPAD_BUTTON_DPAD_RIGHT, kRight}};
+            for (const auto& [from, to] : kButtons)
+                if (SDL_GetGamepadButton(pad, from)) in.down |= to;
+            if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 10000) in.down |= kZL;
+            if (SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 10000) in.down |= kZR;
+            in.lx = Axis(pad, SDL_GAMEPAD_AXIS_LEFTX);
+            in.ly = -Axis(pad, SDL_GAMEPAD_AXIS_LEFTY);
+            in.rx = Axis(pad, SDL_GAMEPAD_AXIS_RIGHTX);
+            in.ry = -Axis(pad, SDL_GAMEPAD_AXIS_RIGHTY);
+        }
+        bool anyKey = SDL_GetMouseState(&unusedX, &unusedY) != 0;
+        for (int i = 0; keys != nullptr && i < keyCount && !anyKey; ++i) anyKey = keys[i];
+        if (in.down != 0 || in.lx != 0.0f || in.ly != 0.0f || in.rx != 0.0f || in.ry != 0.0f) usePad = true;
+        else if (anyKey) usePad = false;
+        const bool now2 = pad != nullptr && usePad;
+        static int told = -1;
+        if (told != static_cast<int>(now2)) {
+            told = now2;
+            std::printf("[pad] controls: %s\n", now2 ? SDL_GetGamepadName(pad) : "mouse and keyboard");
+        }
+        StickLook::g.enabled = now2;
+        float atX = 0.0f, atY = 0.0f;
+        if (SDL_Window* window = SDL_GetMouseFocus(); !now2 && grabbed == nullptr && window != nullptr && SDL_GetMouseState(&atX, &atY) != 0) {
+            grabbed = window;
+            std::printf("[pad] mouse kept in the window: %d\n", SDL_SetWindowMouseGrab(window, true));
+        }
+        if (now2) {
+            static const int layout = [] { const char* e = std::getenv("PRIME_BUTTONS"); return e != nullptr ? std::atoi(e) : 0; }();
+            return FromPad(in, {.buttons = layout}, s, dt);
+        }
+    }
+#endif
 
     // Mouse: absolute pointer inside the focused window.
     float mx = 0.0f, my = 0.0f;

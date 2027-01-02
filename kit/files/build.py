@@ -26,6 +26,8 @@ def sha256(path):
         for b in iter(lambda: f.read(1 << 20), b''): h.update(b)
     return h.hexdigest()
 def map_sha(p): return hashlib.sha256('\n'.join(sorted({l.split()[0].lower() for l in open(p) if l.strip() and l[0] != '#'})).encode()).hexdigest()  # the function addresses, in any order
+def body_sha(p):  # the finished program without its icon and title
+    d = open(p, 'rb').read(); return hashlib.sha256(d[:int.from_bytes(d[24:28], 'little')]).hexdigest()
 def run(cmd, log, cwd=None):
     with open(log, 'w', encoding='utf-8', errors='replace') as f: r = subprocess.run(cmd, cwd=cwd, stdout=f, stderr=subprocess.STDOUT)
     if r.returncode: fail(f'{os.path.basename(str(cmd[0]))} failed (exit {r.returncode}); log: {log}\n' + open(log, encoding='utf-8', errors='replace').read()[-3000:])
@@ -129,7 +131,7 @@ def icon(disc):
     except Exception as e: say(f'no icon ({e}); the homebrew menu will show the default one')  # it works without one
 
 def nro(name, elf, title, to, jpg):
-    p = f'{WORK}/link_{name}/{name}.nacp'; open(p, 'wb').write(nxtools.make_nacp(title, 'build 60', '0.5'))
+    p = f'{WORK}/link_{name}/{name}.nacp'; open(p, 'wb').write(nxtools.make_nacp(title, 'build 61', '0.6'))
     os.makedirs(os.path.dirname(f'{TRI}/{to}'), exist_ok=True); nxtools.elf2nro(elf, f'{TRI}/{to}', icon=jpg, nacp=p)
 
 def main():
@@ -156,6 +158,11 @@ def main():
         if os.path.exists(TRI + '/disc'): shutil.rmtree(TRI + '/disc')
         (shutil.copytree if a.keep_work else shutil.move)(disc, TRI + '/disc')
         for x in glob.glob(TRI + '/disc/.complete'): os.remove(x)
+    known = K + '/online.json'  # what this kit's builds come out as, for the update check in the game
+    if os.path.exists(known):
+        other = [f for f, h in json.loads(read(known)).items() if body_sha(f'{TRI}/{f}') != h]
+        say('The update check in the game will work with this build.' if not other else 'NOTE: ' + ', '.join(other) + ' came out different from the build this kit was tested with (another devkitPro version?). '
+            'The game should work, but it cannot update itself: later versions need the kit again.')
     say(f'done in {int(time.time() - t0) // 60} min. Copy the "switch" folder inside "{ROOT}/SD" to the root of your SD card (about 4.5 GB).')
 
 if __name__ == '__main__': main()

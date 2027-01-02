@@ -110,13 +110,31 @@ extern "C" void GX__SetVtxDesc_8016d3a4(uint32_t a, uint32_t t) {
 PPC_NATIVE_OVERRIDE_VOID(8016d3a4, GX__SetVtxDesc_8016d3a4, (uint32_t a, uint32_t t), (a, t));
 
 extern "C" void GX__SetVtxDescv_8016d608(uint32_t la) {
-    if(!la) return; uint32_t p=la;
+    if(!la) return;
+    // The list goes into the record itself: games call this for nearly every model, and a list of its own cost two trips to the heap.
+    struct Pairs { uint8_t n; uint8_t at[32][2]; } few;
+    uint32_t p = la; bool fits = true;
+    for (few.n = 0;; p += 8) {
+        const uint32_t a = Memory::Read32(p);
+        if (a == 0xFFu) break;
+        const uint32_t t = Memory::Read32(p + 4);
+        if (few.n == 32 || a > 0xFFu || t > 0xFFu) { fits = false; break; }
+        few.at[few.n][0] = static_cast<uint8_t>(a); few.at[few.n++][1] = static_cast<uint8_t>(t);
+    }
+    if (fits) {
+        if (GxVtxShadow::OnGameThread()) {
+            for (uint32_t i = 0; i < few.n; ++i) GxVtxShadow::g_tracker.SetVtxDesc(few.at[i][0], few.at[i][1]);
+        }
+        GxWorker::Run([few] {
+            for (uint32_t i = 0; i < few.n; ++i) SetVtxDescHle(few.at[i][0], few.at[i][1]);
+        });
+        return;
+    }
     std::vector<std::array<uint32_t, 2>> list;
-    while(true){
-        uint32_t a=Memory::Read32(p);
-        if(a==0xFFu) break;
-        list.push_back({a, Memory::Read32(p+4)});
-        p+=8;
+    for (p = la;; p += 8) {
+        const uint32_t a = Memory::Read32(p);
+        if (a == 0xFFu) break;
+        list.push_back({a, Memory::Read32(p + 4)});
     }
     if (GxVtxShadow::OnGameThread()) {
         for (const auto& [a, t] : list) GxVtxShadow::g_tracker.SetVtxDesc(a, t);

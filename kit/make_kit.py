@@ -36,7 +36,7 @@ def header(h):
     if os.path.exists(h) and h not in HDR: HDR.add(h); cp(h, K + '/ext/' + h[3:])
 
 def translated(g):
-    X = f'{T}/tmp/nxrt_{g}'; E = f'{K}/{g}'; objs = open(X + '/objs.txt').read().split(); nj = open(X + '/build.ninja').read()
+    prof = f'{T}/tmp/pgo/{g}_fight.profdata'; X = f'{T}/tmp/nxrt_{g}_t'; E = f'{K}/{g}'; objs = open(X + '/objs.txt').read().split(); nj = open(X + '/build.ninja').read()
     game = [o for o in objs if o.endswith(GAME_OBJS)]; assert len(game) == 4, game
     rest = [o for o in objs if o not in game]; dep = [o for o in rest if re.search(r'^o/(_deps|sdl|uam)|sqlite3|cryptopp|zstd|xxhash', o)]
     own = [o for o in rest if o not in set(dep)]; short = {o: f'{i:03}_{os.path.basename(o)}' for i, o in enumerate(own)}
@@ -51,12 +51,12 @@ def translated(g):
         for h in D.get(o, []): header(h)
     put(E + '/game_objects.txt', places('\n'.join(lines)))
     header(T + '/wiicompiled/runtime/game/runtime_config_values.cpp')
-    DS = deps(f'{T}/tmp/nxbuild_{g}'); assert len(DS) > 50
+    DS = deps(f'{T}/tmp/nxbuild_{g}_t'); assert len(DS) > 50
     for v in DS.values():
         for h in v: header(h)
-    b = open(f'{T}/tmp/nxbuild_{g}/build.ninja').read(); r = re.search(r'^  command = (.*)$', b, re.M)[1].replace(f'{T}/tmp/pgo/{g}.profdata', '{PROF}')
+    b = open(f'{T}/tmp/nxbuild_{g}_t/build.ninja').read(); r = re.search(r'^  command = (.*)$', b, re.M)[1].replace(prof, '{PROF}')
     put(E + '/shard_command.txt', places(r))
-    if os.path.exists(f'{T}/tmp/pgo/{g}.profdata'): cp(f'{T}/tmp/pgo/{g}.profdata', E + '/play.profdata')
+    cp(prof, E + '/play.profdata'); assert '{PROF}' in r and '/pgo/' not in r
     J = f'{T}/wiicompiled/projects/{g}'; cptree(J + '/native', E + '/project/native'); cptree(J + '/include', E + '/project/include')
     y = open(J + '/recomp.yml').read().replace(R + '/game/', '@GAME@/').replace(f'root: {T}/tmp/gen_{g}', 'root: @GEN@'); assert ':/' not in y
     put(E + '/project/recomp.yml.in', y)
@@ -101,8 +101,9 @@ def source():
     cptree(R + '/KartPadNX/switch/uam', SRC + '/KartPadNX/switch/uam', shutil.ignore_patterns('.git')); cp(R + '/KartPadNX/aio/pipeline/nxtools.py', SRC + '/KartPadNX/aio/pipeline/nxtools.py')
     for d in ('src', 'deko', 'sdlcfg', 'prompts'): cptree(f'{T}/switch/{d}', f'{SRC}/switch/{d}', no)
     cptree(R + '/switch/patches', SRC + '/switch/patches', no)
-    for f in ('gen_ninja.py', 'gen_runtime.py', 'link.py', 'build_prime3.txt', 'dawn_config.sh'): cp(f'{T}/switch/{f}', f'{SRC}/switch/{f}')
+    for f in ('gen_ninja.py', 'gen_runtime.py', 'link.py', 'build_prime3.txt', 'version_prime3.txt', 'dawn_config.sh', 'pgo_standalone.py'): cp(f'{T}/switch/{f}', f'{SRC}/switch/{f}')
     for f in ('mkmap.py', 'mkmap_rso.py', 'patch_shards.py', 'translate.sh', 'configure.sh', 'sdkmatch.py'): cp(f'{T}/scripts/{f}', f'{SRC}/scripts/{f}')
+    for f in ('make_update.py', 'mkdelta.cpp', 'build.cmd'): cp(f'{T}/online_update/{f}', f'{SRC}/online_update/{f}')
     cp(KIT + '/make_kit.py', SRC + '/kit/make_kit.py'); cptree(KIT + '/files', SRC + '/kit/files', shutil.ignore_patterns('__pycache__')) # not `no`: it would drop build.py and Build.cmd
 
 if __name__ == '__main__': main()

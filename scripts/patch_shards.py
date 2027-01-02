@@ -10,6 +10,9 @@ E={'fe':[('80278604','80278604','{ ctx->gpr[3] = 0; return; } // WiiConnect24 is
  ('80306F74','80306F74','Movie_Step(r3, f1.d);',V+'Movie_Step(uint32_t, double);'), # movies in step with their sound
  # the menu's "connecting" popup after a slot loads (RSO_ScriptGUIScreenFrontEndUI + 0x15634); a friend voucher sent on purpose goes through
  ('81815634','81815634','if (Classic_NoWiiConnect24(r3)) return;','extern "C" bool Classic_NoWiiConnect24(uint32_t);'),
+ # "Check for Update" in place of "Configure WiiConnect24": its text and what it does (fe_menu_natives.cpp)
+ ('8037E50C','8037E50C','Menu_TextAsked(r3, r4);',V+'Menu_TextAsked(uint32_t, uint32_t);'),
+ ('8180950C','8180950C','if (Menu_CheckForUpdate()) return;','extern "C" bool Menu_CheckForUpdate();'),
  ('802A51E0','802A51E0','ctx->gpr[3] = static_cast<uint32_t>(Menu_Language(r3)); return;','extern "C" int32_t Menu_Language(uint32_t);')],
 'mp1':[('80183818','80183818','Classic_LookBegin(r3, r4, f1.d);',LB),('801941C4','80194544','Classic_LookYaw(r29);',LY),('802FB7C8','802FB9D8','Classic_InputRecord(r3);',LI)],
 'mp2':[('80147D1C','80147D1C','Classic_LookBegin(r3, r4, f1.d);',LB),('8015E4B0','8015E7D8','Classic_LookYaw(r29);',LY),('803056B4','803058C4','Classic_InputRecord(r3);',LI)],
@@ -33,7 +36,7 @@ if g=='mp2': # the films' own sound (thp_decode.cpp)
 S={'mp1':('802AC5BC','802AC624','0xBC'),'mp2':('802A5D28','802A5D90','0xA8')}.get(g) # steps per picture (thp_decode.cpp)
 if S: E.append((S[0],S[1],'f31.d = Game_StepTime(f31.d, r29 + %su);'%S[2],'extern "C" double Game_StepTime(double, uint32_t);'))
 if g=='mp3': # native pieces (runtime/src/hle/prime3_fast.cpp)
-    for f,n in (('804C12F8','Prime3_Reverb'),('8026944C','Prime3_Intersections'),('8026F1CC','Prime3_WalkObjects'),('8026EDC8','Prime3_TouchObjects'),('802697A4','Prime3_Near'),('80357020','Prime3_Effect'),('804C0020','Prime3_SyncVoices'),('8034F01C','Prime3_Surface'),('80481DD4','Prime3_Room'),('80482000','Prime3_Room'),('804824C0','Prime3_Room')):
+    for f,n in (('804C12F8','Prime3_Reverb'),('8026944C','Prime3_Intersections'),('8026F1CC','Prime3_WalkObjects'),('8026EDC8','Prime3_TouchObjects'),('802697A4','Prime3_Near'),('80269DA0','Prime3_NearList'),('8030AEA0','Prime3_BoxMeetsBox'),('80357020','Prime3_Effect'),('804C0020','Prime3_SyncVoices'),('8034F01C','Prime3_Surface'),('80481DD4','Prime3_Room'),('80482000','Prime3_Room'),('804824C0','Prime3_Room')):
         E.append((f,f,'if (%s(ctx, 0x%su)) return;'%(n,f),'extern "C" bool %s(CpuContext*, uint32_t);'%n))
     A=V+'Prime3_Ahead(uint32_t, uint32_t);'
     E+=[('8026F1CC','8026F454','Prime3_Ahead(r1 + 8, r28);',A),('8026EDC8','8026EE20','Prime3_Ahead(r20, r17);',A)]
@@ -49,7 +52,8 @@ if g=='mp3': # the rest of a list of surfaces at once; comes after Prime3_Surfac
         E.append((f,l,'if (Prime3_SurfaceList(ctx, r1, r18, r30, r20, r23, r19, r28, r31 - 31496)) goto loc_%s;'%o,
             'extern "C" bool Prime3_SurfaceList(CpuContext*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);'))
 if g=='mp3': # setting up a new material
-    for f,n in (('8034AA3C','Prime3_Solid'),('80349438','Prime3_Clear'),('80349F00','Prime3_ClearGlow'),('80343898','Prime3_Leftovers'),('8036F4D0','Prime3_Flush'),('8034E3D4','Prime3_Textures'))+tuple((s,'Prime3_Step') for s in
+    for f,n in (('8034AA3C','Prime3_Solid'),('80349438','Prime3_Clear'),('80349F00','Prime3_ClearGlow'),('80343898','Prime3_Leftovers'),('8036F4D0','Prime3_Flush'),('8034E3D4','Prime3_Textures'),
+        ('8034B460','Prime3_Bright'),('8034B1C4','Prime3_GlowOnly'),('8034A53C','Prime3_Flat'),('8034CED4','Prime3_NewMaterial'),('8034EF44','Prime3_Arrays'),('8034F840','Prime3_Model'))+tuple((s,'Prime3_Step') for s in
         ('803447A0','80344C44','80344D3C','80345200','80346384','803481FC','803475F4','803474FC','80343F1C')):
         E.append((f,f,'if (%s(ctx, 0x%su)) return;'%(n,f),'extern "C" bool %s(CpuContext*, uint32_t);'%n))
 if g=='mp3': E.append(('8004791C','8004791C','if (Prime3_FilterTest(ctx, 0x8004791Cu)) return;','extern "C" bool Prime3_FilterTest(CpuContext*, uint32_t);')) # PC test of the camera filters (PRIME_FILTER)
@@ -66,16 +70,28 @@ if g=='mp3': # loads the game does not wait for (storage/dvd.cpp, LaterRead)
         ('8035497C','8035497C','Prime3_ReadNeeded(r3 + 4);','extern "C" void Prime3_ReadNeeded(uint32_t);'), # CDvdRequest::WaitUntilComplete
         ('804C943C','804C943C','Prime3_ReadNeeded(r3);','extern "C" void Prime3_ReadNeeded(uint32_t);'), # DVDCancelAsync
         ('804C4D58','804C4D58','Prime3_ReadNeeded(r3);','extern "C" void Prime3_ReadNeeded(uint32_t);')] # DVDClose
+if g=='mp3': # particles drawn as flat pictures: the corners
+    E+=[('8035BA78','8035C828','#if !defined(__SWITCH__)\n    Prime3_SpritesEnd();\n#endif','extern "C" void Prime3_SpritesEnd();'), # PC test
+        ('8035BA78','8035C00C','if (Prime3_Sprites(ctx, r16, r31, r18, r19, r20, r24, r17)) goto loc_8035C828;','extern "C" bool Prime3_Sprites(CpuContext*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);')]
 if g=='mp3': # animated bodies: the pose and the matrices
     for f,n in (('80341AE4','Prime3_PoseTest'),('803EE664','Prime3_SkinPlaces'),('803F02B4','Prime3_SkinSeen'),('803EE9F8','Prime3_SkinLoad')):
         E.append((f,f,'if (%s(ctx, 0x%su)) return;'%(n,f),'extern "C" bool %s(CpuContext*, uint32_t);'%n))
     E.append(('80341AE4','80341BFC','if (Prime3_Pose(ctx, r15, r17, r28, f31.d)) goto loc_8034237C;','extern "C" bool Prime3_Pose(CpuContext*, uint32_t, uint32_t, uint32_t, double);'))
+if g=='mp3': # small functions many parts share
+    for f,n in (('802FEFC4','Prime3_Root'),('8036D8E4','Prime3_InView'),('80380294','Prime3_RingFind'),
+      ('8049CA4C','Prime3_RayFree'),('8049D2D4','Prime3_RayHit'),('804B7C3C','Prime3_TreeChild'),('804A4430','Prime3_Triangle'), # collision
+      ('8049C6BC','Prime3_RayBox'),('8030AEE4','Prime3_BoxesMeet'),('8030FBD0','Prime3_TriangleBox'),('804AF058','Prime3_TreeCollect')):
+        E.append((f,f,'if (%s(ctx, 0x%su)) return;'%(n,f),'extern "C" bool %s(CpuContext*, uint32_t);'%n))
+if g=='mp3' and not own: E.append(('800A28FC','800A28FC','\n#if !defined(__SWITCH__)\n    if (Prime3_MoveBody(ctx, 0x800A28FCu)) return; // PC: PRIME_KINDS\n#endif\n','extern "C" bool Prime3_MoveBody(CpuContext*, uint32_t);')) # moving one solid body
 if own: # the standalone Prime 3: the same places in its own program (projects/prime3/include/prime3_patch_places.txt), and some of its own
     P=dict(l.split()[:2] for l in open(os.path.join(os.path.dirname(os.path.abspath(__file__)),PLACES)) if l[0]!='#')
     to=lambda s:re.sub(r'(?<![0-9A-Fa-f])80[0-9A-F]{6}(?![0-9A-Fa-f])',lambda m:P[m[0]],s).replace('r31 - 31496','r31 + 25688')
     E=[(to(f),to(l),to(c),d) for f,l,c,d in E]
     E+=[('802C1E70','802C1E70','if (Prime3_NoWiiConnect24(0)) { ctx->gpr[3] = 0; return; }','extern "C" bool Prime3_NoWiiConnect24(uint32_t);'), # WiiConnect24 is gone: switched off
-        ('81BE0F74','81BE0F74','if (Prime3_NoWiiConnect24(r3)) return;','extern "C" bool Prime3_NoWiiConnect24(uint32_t);')] # the front end's "connecting" after a save slot loads
+        ('81BE0F74','81BE0F74','if (Prime3_NoWiiConnect24(r3)) { Prime3_UpdateAsk(ctx, r3); return; }','extern "C" bool Prime3_NoWiiConnect24(uint32_t); extern "C" void Prime3_UpdateAsk(CpuContext*, uint32_t);'), # the front end's "connecting" after a save slot loads: looks for an update instead (prime3_update_natives.cpp)
+        ('81BE084C','81BE084C','Prime3_UpdateStep(ctx, r3);',V+'Prime3_UpdateStep(CpuContext*, uint32_t);'),
+        ('81BD0BFC','81BD0BFC','Prime3_UpdateAnswer(ctx, r3);',V+'Prime3_UpdateAnswer(CpuContext*, uint32_t);'),
+        ('803CDBD4','803CDBD4','Prime3_UpdateText(r3, r4);',V+'Prime3_UpdateText(uint32_t, uint32_t);')]
 todo=list(E)
 for p in glob.glob(D+'shard_*.cpp') if E else []:
     t=open(p,newline='').read();crlf='\r\n' in t;t=t.replace('\r\n','\n');o=t

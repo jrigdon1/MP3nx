@@ -91,6 +91,9 @@ void WriteGuestByte(uint32_t addr, uint8_t value) {
 } // namespace
 
 // Runs the GPU callbacks that are due. Returns true while an armed breakpoint has not been reached.
+#if !defined(__SWITCH__)
+std::atomic<int> g_testDrawLagUs{0}; // PRIME_BURN
+#endif
 bool P3_DeliverGpuEvents(CpuContext* ctx) {
     static bool active = false;
     if (active || !GxWorker::g_overlapFrames) return false;
@@ -127,6 +130,9 @@ extern "C" void P3_GXEnableBreakPt(CpuContext* ctx) {
     // The GPU reaches the breakpoint once everything queued before it has run.
     if (Overlap()) {
         ++g_breakPtsArmed;
+#if !defined(__SWITCH__)
+        if (const int lag = g_testDrawLagUs.load(); lag > 0) GxWorker::Submit([lag] { const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(lag); while (std::chrono::steady_clock::now() < until) {} });
+#endif
         GxWorker::Submit([] { g_breakPtsReached.fetch_add(1, std::memory_order_release); });
         GxWorker::Flush();
         return;

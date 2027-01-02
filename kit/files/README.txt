@@ -78,6 +78,10 @@ Settings: SD:/switch/prime3/perf.cfg, one "name value" per line, for example:
 The choices of the port options are in options.cfg and prime3.cfg next to it. A log of the last run is written to
 SD:/switch/prime3/log.txt, the four before it to log_1.txt to log_4.txt.
 
+Updates from the Switch (new in 0.6): when you load a save slot, the game looks once per start whether there is a newer version
+and asks before it loads anything. Without internet it goes straight on. To switch it off, put "update_check 0" in
+SD:/switch/prime3/perf.cfg.
+
 Saves are in SD:/switch/prime3/UserData. Back them up before updating; an update goes on with them.
 
 Licences: the kit's own code is GPL-3.0 (see LICENSE); the source is in the "source" folder. Third-party parts and

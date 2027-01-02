@@ -17,6 +17,9 @@
 #include <string>
 #include <thread>
 #include <utility>
+#include <functional>
+#include <unordered_map>
+#include <map>
 #include <vector>
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -636,6 +639,15 @@ extern "C" bool Prime3_ParticlesTest(CpuContext* ctx, uint32_t self) {
 // 802697A4 looks for the objects near a box. What the objects do themselves stays the game's.
 namespace {
 // The stack goes as deep as in the game's version: some objects copy fields nobody has filled in, and then get the same leftovers.
+#if !defined(__SWITCH__)
+bool TouchOn() { static const bool on = [] { const char* v = std::getenv("PRIME_TOUCH"); return v == nullptr || *v != '0'; }(); return on; } // PRIME_TOUCH=0: without the shortcuts of 2027-01-01, to compare
+std::unordered_map<uint32_t, uint32_t> g_methods[2]; // PRIME_KINDS: asked for a box / touched
+bool KindsOn() { static const bool on = std::getenv("PRIME_KINDS") != nullptr; return on; }
+#define KINDS_METHOD(k, m) do { if (KindsOn()) ++g_methods[k][m]; } while (0)
+#else
+constexpr bool TouchOn() { return true; }
+#define KINDS_METHOD(k, m) do {} while (0)
+#endif
 struct Frame {
     CpuContext* ctx; uint32_t sp;
     Frame(CpuContext* c, uint32_t size) : ctx(c), sp(c->gpr[1]) { W32(sp - size, sp); c->gpr[1] = sp - size; }
@@ -659,6 +671,28 @@ inline uint32_t ById(CpuContext* ctx, uint32_t manager, uint32_t id) {
 inline bool Bounds(CpuContext* ctx, uint32_t o, uint32_t out) {
     const uint32_t method = R32(R32(o) + 0x4C);
     if (method == P3(0x8000A314u) || (method == P3(0x801DC244u) && (!(R32(o + 0x38) & 0x20000000u) || !(R32(o + 0x78) & 0x08000000u)))) return false;
+    auto moving = [&](uint32_t to) { // 801344C8: a moving body's box, at its place
+        for (uint32_t i = 0; i < 12; i += 4) {
+            const float place = RF(o + 0x228 + i) + RF(o + 0x6C + i);
+            WF(to + i, RF(o + 0x1E4 + i) + place); WF(to + 12 + i, RF(o + 0x1F0 + i) + place);
+        }
+    };
+    auto copy = [&](uint32_t from) {
+        for (uint32_t i = 0; i < 24; i += 4) W32(out + i, R32(from + i));
+        MemoryInline::FlatStore<uint8_t>(out + 0x18, 1);
+        return true;
+    };
+    if (!TouchOn()) { KINDS_METHOD(0, method); Virtual(ctx, o, 0x4C, out, o, ctx->gpr[5]); return R32(out + 0x18) >> 24 != 0; }
+    if (method == P3(0x8025F0F0u)) return R32(o + 0x38) & 0x20000000u ? copy(o + 0x14C) : false; // triggers, by far the most
+    if (method == P3(0x801FDC08u)) return R32(o + 0x110) >> 24 ? copy(o + 0xF8) : false;
+    if (method == P3(0x80200548u)) return copy(o + 0x18C);
+    if (method == P3(0x80239870u)) { // a point
+        for (uint32_t i = 0; i < 12; i += 4) { const uint32_t v = R32(o + 0x6C + i); W32(out + i, v); W32(out + 12 + i, v); }
+        MemoryInline::FlatStore<uint8_t>(out + 0x18, 1);
+        return true;
+    }
+    if (method == P3(0x801DC244u) && R32(o + 0x370) == 0) { moving(out); MemoryInline::FlatStore<uint8_t>(out + 0x18, 1); return true; }
+    KINDS_METHOD(0, method);
     Virtual(ctx, o, 0x4C, out, o, ctx->gpr[5]);
     return R32(out + 0x18) >> 24 != 0;
 }
@@ -707,18 +741,35 @@ template <class F> void Update(CpuContext* ctx, uint32_t self, uint32_t o, uint3
     Messages(ctx, R32(self + 0x28));
     W32(o + 0x28, R32(self + 0x29C));
 }
-// 80268BE0 / 80268C54: the first place in a sorted list that is not below v / that is above v
-int Place(uint32_t lists, int list, float v, bool above) {
+// 80268BE0 / 80268C54: the first place in a sorted list that is not below v / that is above v. The game halves the whole list each time, and every
+// look is at another far-off box. As the list is sorted, the search may begin anywhere: here where the same object was last time, mostly two looks.
+uint64_t g_looks = 0, g_searches = 0, g_halvings = 0; // PC: for the table of PRIME_KINDS
+int Place(uint32_t lists, int list, float v, bool above, int from) {
     const uint32_t ids = lists + kIds + static_cast<uint32_t>(list) * kSide, side = lists + 4 + 4 * static_cast<uint32_t>(list);
-    int lo = 0;
-    for (int n = static_cast<int>(R32(lists + kCount + static_cast<uint32_t>(list) * kSide)); n > 0;) {
-        const int half = n / 2, mid = lo + half;
-        const float f = RF(side + static_cast<uint32_t>(RS16(ids + 2 * static_cast<uint32_t>(mid))) * kNode);
-        if (above ? !(v < f) : f < v) { lo = mid + 1; n -= half + 1; } else n = half;
-    }
+    const int count = static_cast<int>(R32(lists + kCount + static_cast<uint32_t>(list) * kSide));
+    auto before = [&](int i) { // whether the place looked for lies behind i
+#if !defined(__SWITCH__)
+        ++g_looks;
+#endif
+        const float f = RF(side + static_cast<uint32_t>(RS16(ids + 2 * static_cast<uint32_t>(i))) * kNode);
+        return above ? !(v < f) : f < v;
+    };
+#if !defined(__SWITCH__)
+    ++g_searches; for (int n = count; n > 0; n /= 2) ++g_halvings;
+#endif
+    if (count <= 0) return 0;
+    int lo = 0, hi = count; // the answer is in lo..hi
+    if (!TouchOn()) { while (lo < hi) { const int mid = lo + (hi - lo) / 2; if (before(mid)) lo = mid + 1; else hi = mid; } return static_cast<int16_t>(lo); }
+    from = std::clamp(from, 0, count);
+    for (int step = 1, at = from; at < hi; step *= 2) { if (before(at)) { lo = at + 1; at += step; } else { hi = at; break; } }
+    if (lo <= from) for (int step = 1, at = from - 1; at >= lo; step *= 2) { if (before(at)) { lo = at + 1; break; } hi = at; at -= step; }
+    while (lo < hi) { const int mid = lo + (hi - lo) / 2; if (before(mid)) lo = mid + 1; else hi = mid; }
     return static_cast<int16_t>(lo);
 }
-uint32_t Near(CpuContext* ctx, uint32_t lists, uint32_t object, uint32_t box, uint32_t filter) { // 802697A4
+int16_t g_places0[2049][3][4]; // where each object was last; only hints, the last row is for callers without an object
+uint32_t Near(CpuContext* ctx, uint32_t lists, uint32_t object, uint32_t box, uint32_t filter, uint32_t who = 0) { // 802697A4; who: the object that asks, for the hints
+    if (who == 0) who = object;
+    auto& last = g_places0[who ? R32(who + 8) & 0x7FF : 2048];
     bool measure = true;
     if (object != 0 && !(R32(object + 0xCC) >> 26 & 1)) {
         const uint32_t id = R32(object + 8) & 0xFFFF, first = R32(lists + 0x1C020);
@@ -727,8 +778,9 @@ uint32_t Near(CpuContext* ctx, uint32_t lists, uint32_t object, uint32_t box, ui
     int at[3][4];
     auto places = [&](int a) {
         const float low = RF(box + 4 * static_cast<uint32_t>(a)), high = RF(box + 4 * static_cast<uint32_t>(a + 3));
-        at[a][0] = Place(lists, a, low, false); at[a][1] = Place(lists, a, high, true);
-        at[a][2] = Place(lists, a + 3, low, false); at[a][3] = Place(lists, a + 3, high, true);
+        at[a][0] = Place(lists, a, low, false, last[a][0]); at[a][1] = Place(lists, a, high, true, last[a][1]);
+        at[a][2] = Place(lists, a + 3, low, false, last[a][2]); at[a][3] = Place(lists, a + 3, high, true, last[a][3]);
+        for (int i = 0; i < 4; ++i) last[a][i] = static_cast<int16_t>(at[a][i]);
     };
     int axis;
     if (measure) { // the axis with the least to look at; the object remembers it
@@ -759,10 +811,106 @@ bool Overlap(uint32_t a, uint32_t b) { // 803147A4
     for (uint32_t i = 0; i < 12; i += 4) if (RF(b + i) > RF(a + 12 + i) || RF(a + i) > RF(b + 12 + i)) return false;
     return true;
 }
+// 80309D1C: whether an object's filter (at f) lets another one's kinds (m) through
+inline bool Passes(uint32_t f, uint64_t m) {
+    switch (R32(f + 0x10)) {
+    case 1: return (m & R64(f)) != 0;
+    case 2: return (m & R64(f + 8)) == 0;
+    case 3: return (m & R64(f)) != 0 && (m & R64(f + 8)) == 0;
+    case 4: return false;
+    default: return true;
+    }
+}
+// 80269DA0: the objects a moving body may hit in a box: near it, and each lets the other through
+void NearList(CpuContext* ctx, uint32_t lists, uint32_t out, uint32_t object, uint32_t box) {
+    const uint64_t kinds = R64(object + 0x78);
+    for (int32_t k = static_cast<int16_t>(Near(ctx, lists, 0, box, object + 0x80, object)); k != -1;) {
+        const uint32_t node = lists + static_cast<uint32_t>(k) * kNode, o = R32(node);
+        k = RS16(node + 0x28);
+        if (k != -1) Fetch(R32(lists + static_cast<uint32_t>(k) * kNode) + 0x80);
+        if (o != object && Passes(o + 0x80, kinds)) { const uint32_t n = R32(out); W32(out + 4 + 4 * n, R32(o + 8)); W32(out, n + 1); }
+        W16(node + 0x28, -1);
+    }
+}
+// 8030AEA0 (with 8030A320 and 8030AEE4): whether a turned box (three rows of four, then its half sizes) and an upright one meet. The game makes a turned
+// box of the upright one first; its directions are then just the three axes, so all products with them fall away. Same order of sums, same answer.
+bool BoxMeetsBox(uint32_t turned, uint32_t upright) {
+    float m[3][3], p[3], a[3], lo[3], hi[3], c[3], b[3];
+    for (uint32_t i = 0; i < 3; ++i) {
+        for (uint32_t k = 0; k < 3; ++k) m[i][k] = RF(turned + 16 * i + 4 * k);
+        p[i] = RF(turned + 16 * i + 12); a[i] = RF(turned + 0x30 + 4 * i);
+        lo[i] = RF(upright + 4 * i); hi[i] = RF(upright + 12 + 4 * i);
+        c[i] = 0.5f * (lo[i] + hi[i]); b[i] = hi[i] - c[i];
+    }
+    const float x = c[0] - p[0], y = c[1] - p[1], z = c[2] - p[2], eps = RF(P3(0x80674D54u));
+    float t[3], r[3][3], q[3][3];
+    for (int i = 0; i < 3; ++i) {
+        t[i] = (x * m[0][i] + y * m[1][i]) + z * m[2][i];
+        for (int k = 0; k < 3; ++k) { r[i][k] = m[k][i]; q[i][k] = std::fabs(r[i][k]); }
+    }
+    for (int i = 0; i < 3; ++i) if (std::fabs(t[i]) > eps + (a[i] + ((b[0] * q[i][0] + b[1] * q[i][1]) + b[2] * q[i][2]))) return false;
+    for (int k = 0; k < 3; ++k) if (std::fabs((r[0][k] * t[0] + r[1][k] * t[1]) + r[2][k] * t[2]) > eps + (((a[0] * q[0][k] + a[1] * q[1][k]) + a[2] * q[2][k]) + b[k])) return false;
+    for (int i = 0; i < 3; ++i) {
+        const int u = i == 0 ? 1 : 0, v = i == 2 ? 1 : 2, w1 = (i + 1) % 3, w2 = (i + 2) % 3;
+        for (int k = 0; k < 3; ++k) {
+            const int f = k == 0 ? 1 : 0, g = k == 2 ? 1 : 2;
+            if (std::fabs(r[w1][k] * t[w2] - r[w2][k] * t[w1]) > eps + ((a[u] * q[v][k] + a[v] * q[u][k]) + (b[f] * q[i][g] + b[g] * q[i][f]))) return false;
+        }
+    }
+    return true;
+}
+// 8025E998, what a trigger does with an object whose box reaches its own. Mostly nothing: its real shape is not touched. That much is answered here.
+bool NotInside(CpuContext* ctx, uint32_t trigger, uint32_t o) {
+    if (!(R32(trigger + 0x38) & 0x20000000u) || R32(o + 0x78) & 4) return true;
+    if (R32(R32(trigger) + 0x94) != P3(0x8025F5D0u) || R32(trigger + 0xD4) != 1) return false;
+    const Frame frame(ctx, 0x50);
+    const uint32_t box = ctx->gpr[1] + 0x20;
+    return !Bounds(ctx, o, box) || !BoxMeetsBox(trigger + 0x164, box);
+}
 void Touch(CpuContext* ctx, uint32_t self, uint32_t a, uint32_t b) { // 8026ED8C
     if (R32(a + 0x38) & 0x01000000u || R32(b + 0x38) & 0x00800000u) return;
+    const uint32_t method = R32(R32(a) + 0x50);
+    if (TouchOn() && (method == P3(0x801DC240u) || method == P3(0x8000A320u))) return; // do nothing
+    if (TouchOn() && method == P3(0x8025E998u) && NotInside(ctx, a, b)) return;
+    KINDS_METHOD(1, method);
     Virtual(ctx, a, 0x50, a, b, self);
 }
+#if !defined(__SWITCH__)
+// PRIME_KINDS=1 (PC): how many objects of each kind (vtable) there are, and what their thinking and touching takes; a table every 10 s.
+struct Kind1 { uint64_t thinks = 0, touches = 0; double think = 0, touch = 0; uint32_t name = 0; };
+std::unordered_map<uint32_t, Kind1> g_kinds;
+struct KindTimer {
+    uint32_t vtable; bool touch; Clock::time_point at;
+    KindTimer(uint32_t object, bool isTouch) : vtable(KindsOn() ? R32(object) : 0), touch(isTouch) { if (vtable) { at = Clock::now(); g_kinds[vtable].name = R32(vtable + 0x14); } }
+    ~KindTimer() {
+        if (!vtable) return;
+        Kind1& k = g_kinds[vtable];
+        if (touch) { ++k.touches; k.touch += Ms(at); } else { ++k.thinks; k.think += Ms(at); }
+    }
+};
+void KindTable() {
+    static uint32_t steps = 0;
+    if (!KindsOn() || ++steps % 600) return;
+    std::vector<std::pair<uint32_t, Kind1>> v(g_kinds.begin(), g_kinds.end());
+    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.second.think + a.second.touch > b.second.think + b.second.touch; });
+    for (size_t i = 0; i < v.size() && i < 24; ++i)
+        std::fprintf(stderr, "[kinds] %u vtable %08X think %08X: %.1f of them, think %.4f ms a step, touch %.4f\n", steps / 600, v[i].first, v[i].second.name, v[i].second.thinks / 600.0, v[i].second.think / 600, v[i].second.touch / 600);
+    g_kinds.clear();
+    std::fprintf(stderr, "[kinds] %u places %.1f a step, %.1f looks each, %.1f by halving\n", steps / 600, g_searches / 600.0, double(g_looks) / std::max<uint64_t>(1, g_searches), double(g_halvings) / std::max<uint64_t>(1, g_searches));
+    g_searches = g_looks = g_halvings = 0;
+    for (int k = 0; k < 2; ++k) {
+        std::vector<std::pair<uint32_t, uint32_t>> m(g_methods[k].begin(), g_methods[k].end());
+        std::sort(m.begin(), m.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        std::fprintf(stderr, "[kinds] %u %s:", steps / 600, k ? "touched" : "boxes");
+        for (size_t i = 0; i < m.size() && i < 10; ++i) std::fprintf(stderr, " %08X %.1f", m[i].first, m[i].second / 600.0);
+        std::fprintf(stderr, "\n");
+        g_methods[k].clear();
+    }
+}
+#else
+struct KindTimer { KindTimer(uint32_t, bool) {} };
+inline void KindTable() {}
+#endif
 bool WalkObjects(CpuContext* ctx) {
     const uint32_t self = ctx->gpr[3], manager = R32(self + 0x28), special = R32(manager + 0x2184);
     if (special != 0 && RF(special + kSpecialMode) > 0.0f) return false; // a mode of its own: the game does it
@@ -786,23 +934,32 @@ bool WalkObjects(CpuContext* ctx) {
         if (i + 6 < n) { Fetch(objects[i + 6]); Fetch(objects[i + 6] + 0x20); }
         const uint32_t o = objects[i];
         if (R32(o + 0x38) >> 30) continue;
-        if (everything || Virtual(ctx, list, 8, list, o, ctx->gpr[5]) != 0) Update(ctx, self, o, 0, dt);
+        if (everything || Virtual(ctx, list, 8, list, o, ctx->gpr[5]) != 0) { [[maybe_unused]] const KindTimer timer(o, false); Update(ctx, self, o, 0, dt); }
     }
     return true;
 }
 bool TouchObjects(CpuContext* ctx) {
     const uint32_t self = ctx->gpr[3], r13 = ctx->gpr[13], own = ctx->gpr[1] - 0x2190, one = own + 0x28, other = own + 0xC;
     if (static_cast<int8_t>(R32(r13 - S3(0x2CD4)) >> 24) == 0) return false; // the game sets up its filter first
+    KindTable();
     const uint32_t list = R32(R32(self + 0x28) + 0x1028);
     uint32_t seen[64] = {};
     static uint32_t ids[2048];
     const Frame frame(ctx, 0x2190);
+    int32_t ahead = RS16(list + 0x4008); // some objects further on, fetched early
+    auto fetch = [&] {
+        if (ahead < 0 || ahead >= 2048) return;
+        const uint32_t e = list + 8 * static_cast<uint32_t>(ahead), f = R32(e + 4);
+        if (f) { Fetch(f); Fetch(f + 0x38); Fetch(f + 0x78); }
+        ahead = RS16(e + 8);
+    };
+    for (int i = 0; i < 5; ++i) fetch();
     for (int32_t at = RS16(list + 0x4008); at != -1;) {
         const uint32_t e = list + 8 * static_cast<uint32_t>(at), o = R32(e + 4);
-        const int32_t next = RS16(e + 8);
-        if (next >= 0) { const uint32_t f = R32(list + 8 * static_cast<uint32_t>(next) + 4); if (f) { Fetch(f); Fetch(f + 0x38); } }
+        fetch();
         [&] {
             if (o == 0 || R32(o + 0x38) >> 30) return;
+            [[maybe_unused]] const KindTimer timer(o, true);
             const uint32_t id = R32(o + 8);
             seen[id >> 5 & 63] |= 1u << (id & 31);
             if (!Bounds(ctx, o, one)) return; // nothing to touch
@@ -938,11 +1095,19 @@ void MixMaterial(CpuContext* ctx, const std::string& name, uint32_t seed) {
     auto byte = [&] { const uint32_t d = dice(4); return d == 0 ? 0u : d == 1 ? 255u : dice(256); };
     auto w8 = [](uint32_t a, uint32_t v) { MemoryInline::FlatStore<uint8_t>(a, static_cast<uint8_t>(v)); };
     auto r16 = [](uint32_t a) { return static_cast<uint32_t>(MemoryInline::FlatLoad<uint16_t>(a)); };
-    const bool solid = name == "m:solid";
-    const uint32_t material = ctx->gpr[3], index = ctx->gpr[5], how = ctx->gpr[solid ? 6 : 7], textures = ctx->gpr[solid ? 7 : 8], line = R32(material + 0x10) + 0x3C * index;
+    const bool whole = name == "m:new", solid = name == "m:solid" || name == "m:bright" || name == "m:glow";
+    if (name == "m:flat") {
+        const uint32_t line = ctx->gpr[3], how = ctx->gpr[5];
+        W32(line + 0x34, dice(0x10000) * 65537 ^ dice(0x10000)); w8(line + 0x2E, byte()); w8(how + 4, dice(13)); W16(how + 6, static_cast<int32_t>(dice(0x10000))); W32(how + 0x10, dice(0x10000) * 65521);
+        W32(P3(0x805CE918u) + 0x598, R32(P3(0x805CE918u) + 0x598) ^ dice(0x1000)); W32(P3(0x8066B958u), dice(4));
+        return;
+    }
+    if (whole) { w8(ctx->gpr[3] + 5, 0); const uint32_t r13 = ctx->gpr[13]; if (dice(4)) W32(r13 - S3(0x69D4), ~0u); w8(r13 - S3(0x243F), dice(5) == 0); w8(r13 - S3(0x243E), dice(2)); w8(r13 - S3(0x2440), dice(2)); w8(r13 - S3(0x245A), dice(20) == 0); w8(r13 - S3(0x2459), dice(2)); }
+    const uint32_t model = ctx->gpr[5], material = whole ? model + 0x18 : ctx->gpr[3], index = whole ? R32(R32(ctx->gpr[4]) + 0xC) : ctx->gpr[5], how = ctx->gpr[whole ? 3 : solid ? 6 : 7], textures = whole ? model + 0x30 : ctx->gpr[solid ? 7 : 8], line = R32(material + 0x10) + 0x3C * index;
     const uint32_t row = R32(textures + 0xC) + 0x1E * index, n = r16(row + 4) >> 1, words = dice(P3(0x80000000u)) * 2 + dice(2);
     W32(line + 0x10, dice(3) ? words : words & ~(0x400u << 15)); // the bright parts need that bit off
-    for (uint32_t i = 0x2F; i <= 0x31; ++i) w8(line + i, byte());
+    for (uint32_t i = 0x2E; i <= 0x31; ++i) w8(line + i, byte());
+    if (whole) { W32(line + 4, R32(line + 4) ^ (dice(2) ? 0 : 1u << dice(32))); if (dice(8) == 0) W32(line + 0x10, (dice(2) ? 5u : 7u) << 3); }
     W32(line + 0x34, words * 7); if (dice(2)) W32(line + 0x38, words * 13);
     uint32_t valid = 0xFFFF; for (uint32_t i = 0; i < 11; ++i) valid = std::min(valid, r16(line + 0x16 + 2 * i)); // the lowest one belongs to a texture
     if (valid == 0xFFFF) valid = 0;
@@ -955,11 +1120,12 @@ void MixMaterial(CpuContext* ctx, const std::string& name, uint32_t seed) {
         for (uint32_t i = 8; i < 0x60; i += 4) W32(scratch + i, std::bit_cast<uint32_t>(static_cast<float>(dice(1000)) / 500.0f));
         ++g_branches[12];
     }
-    const uint32_t kind = dice(11);
+    const uint32_t kind = dice(13);
     w8(how + 4, kind); W16(how + 6, static_cast<int32_t>(dice(0x10000) & (dice(2) ? 0x620B : 0x7A0B)));
     for (uint32_t i = 0x10; i < 0x14; ++i) w8(how + i, byte());
     if (dice(4) == 0) W32(how + 0x10, dice(2) ? 0 : ~0u);
-    if (!solid) ctx->gpr[6] = byte();
+    if (whole && dice(4) == 0) { w8(how + 4, 0); W16(how + 6, 0); }
+    if (!solid && !whole) ctx->gpr[6] = byte();
     W32(P3(0x805CE918u) + 0x598, R32(P3(0x805CE918u) + 0x598) ^ dice(0x1000));
     W32(P3(0x8066B958u), dice(4)); // the pass
     ++g_branches[kind]; for (uint32_t i = 0; i < 12; ++i) if (words >> (3 + i) & 1) ++g_branches[16 + i];
@@ -995,6 +1161,8 @@ bool BothWays(const char* name, CpuContext* ctx, uint32_t self, uint32_t every, 
     static std::vector<uint8_t> modules0(kModulesEnd - kModules), modules1(kModulesEnd - kModules);
     uint8_t* modules = Memory::GetPointer(kModules, kModulesEnd - kModules);
     std::memcpy(modules0.data(), modules, modules0.size());
+    constexpr size_t kQuick = 0x4000; // the console's small fast memory: the collision lists are made there
+    static std::array<uint8_t, kQuick> quick0, quick1; uint8_t* quick = Memory::GetPointer(0xE0000000u, kQuick); std::memcpy(quick0.data(), quick, kQuick);
     const CpuContext real = *ctx;
     if (effectsOnly) voices ? ScrambleVoices(ctx, seed) : Scramble(ctx, effect, seed);
     static const uint32_t mixes = [] { const char* v = std::getenv("PRIME_MIX"); return v ? static_cast<uint32_t>(std::atoi(v)) * 1000003u : 0u; }();
@@ -1019,6 +1187,7 @@ bool BothWays(const char* name, CpuContext* ctx, uint32_t self, uint32_t every, 
     const uint32_t r3 = ctx->gpr[3], sound1 = g_sound;
     const std::vector<uint32_t> gx1 = std::exchange(g_gx, {});
     std::memcpy(modules1.data(), modules, modules1.size()); std::memcpy(modules, modules0.data(), modules0.size());
+    std::memcpy(quick1.data(), quick, kQuick); std::memcpy(quick, quick0.data(), kQuick);
     std::memcpy(after.data(), one, kOne); std::memcpy(after.data() + kOne, two, kTwo);
     for (size_t o = 0; o < kOne + kTwo; o += kPage) { uint8_t* m = o < kOne ? one + o : two + (o - kOne); if (std::memcmp(m, &before[o], kPage)) std::memcpy(m, &before[o], kPage); }
     *ctx = start;
@@ -1037,6 +1206,7 @@ bool BothWays(const char* name, CpuContext* ctx, uint32_t self, uint32_t every, 
     size_t bad = 0;
     if (drawing && gx1 != g_gx) { ++bad; if (y.unequal < 8) std::fprintf(stderr, "[fast] %s: %zu graphics calls against %zu\n", name, gx1.size() / 3, g_gx.size() / 3); }
     for (size_t o = 0; o < modules1.size(); o += 4) if (std::memcmp(modules + o, &modules1[o], 4)) { if (bad++ < 4 && y.unequal < 8) std::fprintf(stderr, "[fast] %s: module data at %08X differs\n", name, static_cast<unsigned>(kModules + o)); }
+    for (size_t o = 0; o < kQuick; o += 4) if (std::memcmp(quick + o, &quick1[o], 4)) { if (bad++ < 4 && y.unequal < 8) std::fprintf(stderr, "[fast] %s: fast memory at %X differs\n", name, static_cast<unsigned>(o)); }
     const std::string kind0 = name;
     for (size_t p = 0; p < kOne + kTwo; p += kPage) {
         const uint8_t* page = p < kOne ? one + p : two + (p - kOne);
@@ -1060,7 +1230,7 @@ bool BothWays(const char* name, CpuContext* ctx, uint32_t self, uint32_t every, 
     }
     if (std::string(name) == "effects" && r3 != ctx->gpr[3]) { ++bad; std::fprintf(stderr, "[fast] effects: result %X, the game %X\n", r3, ctx->gpr[3]); }
     const std::string kind = name;
-    if ((kind == "m:solid" || kind == "m:clear" || kind == "m:clearglow") && r3 != ctx->gpr[3]) { ++bad; std::fprintf(stderr, "[fast] %s: result %X, the game %X\n", name, r3, ctx->gpr[3]); }
+    if ((kind == "m:solid" || kind == "m:clear" || kind == "m:clearglow" || kind == "m:bright" || kind == "m:glow" || kind == "m:flat") && r3 != ctx->gpr[3]) { ++bad; std::fprintf(stderr, "[fast] %s: result %X, the game %X\n", name, r3, ctx->gpr[3]); }
     y.unequal += bad != 0;
     g_callsSeen += drawing ? gx1.size() / 3 : 0;
     if (mix) {
@@ -1759,6 +1929,8 @@ void GX__SetZMode_80172824(uint32_t, uint32_t, uint32_t);
 void GX__SetZCompLoc_80172858(uint32_t);
 void GX__SetDstAlpha_8017295c(uint32_t, uint32_t);
 void GX_HLE_FIFO_WriteBurst(const uint8_t* data, uint32_t sizeBytes);
+void GX__SetVtxDescv_8016d608(uint32_t);
+void GX__SetArray_8016e32c(uint32_t, uint32_t, uint32_t);
 }
 namespace {
 constexpr uint32_t kD = kDrawState, kEnv = kD + 0x498, kRegs = kD + 0x598, kScaled = P3(0x805CE308u), kPasses = P3(0x805CFD40u), kGx = P3(0x80676080u);
@@ -2176,6 +2348,68 @@ struct Stages { // the game's record on its stack while a material is set up
         }
         return 1;
     }
+    void Dimmed(uint32_t level, uint32_t first) { // 80346B50
+        ConstantColour(k, R8(line + 0x34) * level / 255, R8(line + 0x35) * level / 255, R8(line + 0x36) * level / 255, R8(line + 0x37));
+        ChooseColour(stage, k + 0xC);
+        ColourIn(stage, ((first ? 2u : 10u) << 8) | 0xF0EF);
+        ColourOp(stage, 0x18);
+        const bool fresh = AlphaFromColour();
+        AlphaOp(stage, 8);
+        Order(stage, 0xFF, 0xFF, fresh || !first ? 4 : 0xFF);
+        NextConstant();
+        ++stage;
+    }
+    void Masked(uint32_t slot, uint32_t alphaIn) { // the two steps below: alpha kept apart from the colour
+        ColourIn(stage, 0xFFF0); AlphaIn(stage, alphaIn);
+        ColourOp(stage, 8); AlphaOp(stage, 0xC8);
+        Sample(slot, 0xFF);
+    }
+    void CutoutApart() { // 803464D0
+        if (!(bits & 8)) return;
+        const uint32_t w = TextureWord(0x1C);
+        Masked(3, w >> 27 & 0x10 ? 0x7E70 : 0xEE70);
+        Scale(stage, w >> 27);
+        ++stage;
+    }
+    void SpecularApart() { // 80346788
+        if (!((word >> 15) & 0x400) || !(bits & 0x40)) return;
+        Masked(6, 0xEE70);
+        Env(stage + 16, 0xFFFFFFF0u, 4);
+        Scaled(stage);
+        ++stage;
+    }
+    void GlowAlone(uint32_t how) { // 80347B3C
+        const uint32_t a = R8(line + 0x30);
+        alphaUsed = 1;
+        if (!(bits & 0x10)) {
+            if (a == 0) return;
+            ColourIn(stage, 0xFFFF);
+            ChooseAlpha(stage, Eighth(a));
+            AlphaIn(stage, 0xFFE0);
+            Alone();
+            return;
+        }
+        const uint32_t w = TextureWord(0x1E) >> 27;
+        bool more = false;
+        if ((w & 8) && (R16(how + 6) & 0x4000)) {
+            const uint32_t c = R32(P3(0x8066FEB4u));
+            ConstantColour(k, c >> 24, c >> 16 & 0xFF, c >> 8 & 0xFF, c & 0xFF);
+            NextConstant();
+            ChooseColour(stage, k - 1 + 0xC);
+        } else ChooseColour(stage, 0);
+        ColourIn(stage, 0xF8EF);
+        if (w & 4) {
+            Scale(stage, w);
+            const uint32_t b = R8(line + 0x31);
+            if (a && !b) { ChooseAlpha(stage, Eighth(a)); AlphaIn(stage, 0xDFC0); }
+            else { ChooseAlpha(stage, Eighth(b)); AlphaIn(stage, 0xF370); more = a != 0; }
+        } else if (a) { ChooseAlpha(stage, Eighth(a)); AlphaIn(stage, 0xFFE0); }
+        else AlphaIn(stage, 0xFFF0);
+        Plain(stage);
+        Sample(4, 0xFF);
+        ++stage;
+        if (more) Constant(a);
+    }
     uint32_t Hidden() { // 803474FC
         if (!(bits & 0x400)) return 0;
         ColourIn(stage, 0xFFF0);
@@ -2336,6 +2570,244 @@ uint32_t ClearGlow(CpuContext* ctx, uint32_t material, uint32_t surface, uint32_
     DrawList(ctx, surface, nullptr);
     return passes + 1;
 }
+// The ending of the two kinds below: the tint, and added to the picture
+uint32_t AddedEnd(CpuContext* ctx, Stages& s, uint32_t surface, uint32_t how) {
+    const uint32_t colour = R32(how + 0x10), a = colour & 0xFF;
+    switch (R8(how + 4)) {
+    case 1: if (colour != ~0u) s.Tint(colour, true, true, 0xF0EF, 0xE370); break; // 80348A54
+    case 2: if (colour != 0) s.Tint(colour, true, true, 0xFCE0, 0xDF80); break; // 80348628
+    case 4: case 10: case 12: // 80349124
+        if (colour != ~0u) s.Tint(((colour >> 24) * a / 255) << 24 | ((colour >> 16 & 0xFF) * a / 255) << 16 | ((colour >> 8 & 0xFF) * a / 255) << 8 | a, true, true, 0xF0EF, 0xE370);
+        break;
+    case 5: case 6: case 7: s.Tint((a > 0x7F ? (a - 0x80) << 1 : 0) * 0x01010101u, true, false, 0xF0EF, 0xFF80); break; // 80348BE4
+    case 8: s.Theirs(P3(0x80346FD4u), colour); break;
+    default: break;
+    }
+    Depth(how, 1, 3, 0);
+    AlphaTest();
+    Blend(ctx, 0x121);
+    s.Finish();
+    if (!(R16(how + 6) & 0x1000)) DrawList(ctx, surface, nullptr);
+    return 1;
+}
+uint32_t Bright(CpuContext* ctx, uint32_t material, uint32_t surface, uint32_t index, uint32_t how, uint32_t textures) { // 8034B460
+    const Frame frame(ctx, 0x70);
+    Stages s(ctx, ctx->gpr[1] + 0x1C);
+    PassWrite(0);
+    s.Of(material, index, textures);
+    if ((s.word >> 15) & 0x4000) { PassSave(2, kPass2); PassKeep(2); }
+    s.Count();
+    const uint32_t first = s.First(0);
+    s.Second(first);
+    s.Opacity(first);
+    const uint32_t level = R8(s.line + 0x2E);
+    if (!(s.bits & 4) || (level == 0xFF && !(s.word >> 18 & 1))) {
+        if (s.bits & 4) s.Base(0, level, first); else s.Dimmed(level, first);
+        s.Specular(0, first);
+        s.Glow(how);
+    } else {
+        if (!first) { ColourIn(s.stage, 0xFFF0); AlphaIn(s.stage, 0xFFD0); Plain(s.stage); Order(s.stage, 0xFF, 0xFF, 4); ++s.stage; }
+        ColourIn(s.stage, ((first ? 2u : 10u) << 4) | 0xF80F);
+        if (level < 0xFF) {
+            const uint32_t rest = s.line & 0xFF; // the game leaves the colour unset
+            ConstantColour(s.k, rest, rest, rest, level);
+            ChooseAlpha(s.stage, s.k + 0x1C);
+            s.NextConstant();
+            AlphaIn(s.stage, 0xFA70);
+        } else AlphaIn(s.stage, 0xFFC0);
+        ColourOp(s.stage, first ? 0x18 : 8); AlphaOp(s.stage, 0xC8);
+        s.Sample(2, first ? 0xFF : 4);
+        ++s.stage;
+        s.CutoutApart();
+        s.SpecularApart();
+        s.Specular(0, first);
+        Plain(s.stage);
+        const uint32_t a = R8(s.line + 0x30);
+        uint32_t w = 0;
+        if (s.bits & 0x10) { ColourIn(s.stage, 0xF708); s.Sample(4, 0xFF); w = s.TextureWord(0x1E) >> 27; }
+        else { ColourIn(s.stage, 0xF70F); Order(s.stage, 0xFF, 0xFF, 0xFF); }
+        if (w & 4) { s.Scale(s.stage, w); AlphaIn(s.stage, 0x9F80); }
+        else if (a) { AlphaIn(s.stage, 0xDF80); ChooseAlpha(s.stage, Eighth(a)); }
+        else AlphaIn(s.stage, 0xFF80);
+        ++s.stage;
+        if ((w & 4) && a) s.Constant(a);
+    }
+    s.Hidden();
+    return AddedEnd(ctx, s, surface, how);
+}
+uint32_t GlowOnly(CpuContext* ctx, uint32_t material, uint32_t surface, uint32_t index, uint32_t how, uint32_t textures) { // 8034B1C4
+    const Frame frame(ctx, 0x60);
+    Stages s(ctx, ctx->gpr[1] + 0x1C);
+    PassWrite(0);
+    s.Of(material, index, textures);
+    if ((s.word >> 15) & 0x4000) { PassSave(2, kPass2); PassKeep(2); }
+    s.Count();
+    s.GlowAlone(how);
+    s.Hidden();
+    s.Specular(0, 0);
+    return AddedEnd(ctx, s, surface, how);
+}
+uint32_t Flat(CpuContext* ctx, uint32_t line, uint32_t surface, uint32_t how) { // 8034A53C
+    const Frame frame(ctx, 0x50);
+    Stages s(ctx, ctx->gpr[1] + 0x10);
+    const int32_t kind = static_cast<int8_t>(R8(how + 4));
+    uint32_t c[4] = {R8(line + 0x34), R8(line + 0x35), R8(line + 0x36), R8(line + 0x2E)};
+    if (kind > 9) for (uint32_t i = 0; i < 4; ++i) c[i] = c[i] * R8(how + 0x10 + i) / 255;
+    ConstantColour(0, c[0], c[1], c[2], c[3]);
+    ChooseColour(0, 0xC); ChooseAlpha(0, 0x1C);
+    s.NextConstant();
+    ColourIn(0, 0xFFFE); AlphaIn(0, 0xFFE0);
+    Plain(0);
+    s.stage = 1;
+    Depth(how, 1, 3, 0);
+    Blend(ctx, (kind >= 11 ? 0x20u : 0xA0u) | 0x401);
+    s.Finish();
+    if (!(R16(how + 6) & 0x1000)) DrawList(ctx, surface, nullptr);
+    return 1;
+}
+void VertexKinds(uint32_t wanted) { // 8036F784: which parts a vertex has
+    const uint32_t old = R32(kD + 0x7C);
+    if (wanted == old) return;
+    constexpr uint32_t kList = P3(0x805CEFB8u);
+    uint32_t at = kList;
+    auto add = [&](uint32_t part, uint32_t how) { W32(at, part); W32(at + 4, how); at += 8; };
+    for (uint32_t i = 0; i < 11; ++i) if ((wanted ^ old) >> (2 * i) & 3) add(i + 9, wanted >> (2 * i) & 3);
+    for (uint32_t i = 0; i < 8; ++i) if ((wanted ^ old) >> (24 + i) & 1) add(i, wanted >> (24 + i) & 1);
+    add(0xFF, 0);
+    GX__SetVtxDescv_8016d608(kList);
+    W32(kD + 0x7C, wanted);
+}
+// 8034CAD8: which of the 19 kinds of setting up a material this one needs, and how opaque it is
+uint32_t Kind(CpuContext* ctx, uint32_t how, uint32_t line, uint32_t& alpha) {
+    const uint32_t r13 = ctx->gpr[13], level = R8(line + 0x2E), flags = R16(how + 6), word = R32(line + 0x10), f = word >> 15, parts = word >> 3 & 0xFFF;
+    const int32_t way = static_cast<int8_t>(R8(how + 4));
+    const uint32_t own = R8(how + 0x13);
+    uint32_t a = way > 9 ? level * own / 255 : level, kind = 2;
+    const bool glow = f & 0x20, clear = f & 8;
+    if (R8(r13 - S3(0x245A))) kind = 11;
+    else if (f & 0x200) kind = 10;
+    else if (f & 0x800) kind = 15;
+    else if (R8(r13 - S3(0x243F))) {
+        if ((f & 0x8000) && a == 0xFF) kind = 18;
+        else if (glow) kind = 16;
+        else kind = !clear && a == 0xFF && R8(r13 - S3(0x243E)) ? 18 : 17;
+    } else if (glow && !clear) kind = 5;
+    else if (way > 11) kind = 6;
+    else {
+        const bool whole = (f & 0x10) && a == 0xFF, seen = (clear || level < 0xFF) && !whole;
+        const bool single = (flags & 0x800) || (seen && (f & 1)), other = R32(P3(0x8066B958u)) == 0 && R8(r13 - S3(0x2440)) != 0;
+        if (glow) kind = single || !other ? (parts & 0x10 ? 1 : 0) : 8;
+        else if (whole) kind = 9;
+        else if (clear || a < 0xFF) kind = (parts & 0x410 ? 1 : 0) + (single || !other ? 0 : 7);
+    }
+    if (way >= 5 && way <= 7) {
+        if (own >= 0x80 && own != 0xFF) a = (own - 0x80) << 1;
+        else if (own != 0xFF) kind = kind == 2 ? (way == 6 ? 13 : way == 7 ? 14 : 12) : 10;
+    } else if (way == 4 && kind != 2) {
+        const float part = static_cast<float>(own) * RF(P3(0x80674FD4u)), now = static_cast<float>(a) * part;
+        a = static_cast<uint32_t>(now > 255.0f ? 255.0f : now);
+    }
+    if (kind == 2 && way == 0 && flags == 0) { if (parts == 5) kind = 3; else if (parts == 7) kind = 4; }
+    alpha = a & 0xFF;
+    return kind;
+}
+// 8034CED4: one surface of a model, whatever came before it. false: the game has to do it, nothing has happened yet.
+bool NewMaterial(CpuContext* ctx, uint32_t how, uint32_t surface, uint32_t model) {
+    const uint32_t r13 = ctx->gpr[13];
+    uint32_t material = R32(surface + 0xC);
+    if (const uint32_t set = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(R8(how + 5)))); set != 0) { // 8034FE58
+        const uint32_t sets = (R32(model + 0x7C) >> 15) & 0xFF;
+        if (sets == 0) return false;
+        material += (set < sets ? set : sets - 1) * (R32(model + 0x2C) / sets);
+    }
+    const uint32_t shader = static_cast<uint32_t>(RS16(R32(model + 0x3C) + 0x1E * material)), last = R32(r13 - S3(0x69D4)), flags = R16(how + 6);
+    const Frame frame(ctx, 0x80);
+    if (R8(r13 - S3(0x69D8)) != 0 && R32(r13 - S3(0x2460)) == model) {
+        if (last == material) { if (!(flags & 0x1000)) DrawList(ctx, surface, nullptr); return true; }
+        if (const uint32_t was = R32(r13 - S3(0x69D0)); last != ~0u && was != ~0u && was == shader) {
+            if (!(flags & 4)) Textures(ctx, model, material);
+            if (!(flags & 0x1000)) DrawList(ctx, surface, nullptr);
+            W32(r13 - S3(0x69D4), material);
+            return true;
+        }
+    }
+    W32(r13 - S3(0x2460), model); W32(r13 - S3(0x69D4), material); W32(r13 - S3(0x69D0), shader);
+    Leftovers(ctx);
+    PassSave(0, P3(0x805CE3B8u)); PassSave(3, P3(0x805CE3D0u));
+    if (!(flags & 4)) Textures(ctx, model, material);
+    const uint32_t line = R32(model + 0x28) + 0x3C * material, materials = model + 0x18, textures = model + 0x30, slot = ctx->gpr[1] + 0x54;
+    VertexKinds(R32(line + 4));
+    uint32_t alpha = 0, done = 0;
+    const uint32_t kind = Kind(ctx, how, line, alpha);
+    auto theirs = [&](uint32_t f, auto... more) {
+        W32(slot, surface);
+        uint32_t n = 3;
+        ((ctx->gpr[n++] = more), ...);
+        InvokeIndirectCpu(f, ctx);
+        done = ctx->gpr[3];
+    };
+    auto five = [&](uint32_t f) { theirs(f, materials, slot, material, how, textures); };
+    auto six = [&](uint32_t f) { theirs(f, materials, slot, material, alpha, how, textures); };
+    switch (kind) {
+    case 0: done = Clear(ctx, materials, surface, material, alpha, how, textures); break;
+    case 1: done = ClearGlow(ctx, materials, surface, material, alpha, how, textures); break;
+    case 2: done = Solid(ctx, materials, surface, material, how, textures); break;
+    case 3: five(P3(0x8034ADB4u)); break;
+    case 4: five(P3(0x8034AFB0u)); break;
+    case 5: done = GlowOnly(ctx, materials, surface, material, how, textures); break;
+    case 6: done = Bright(ctx, materials, surface, material, how, textures); break;
+    case 7: six(P3(0x8034BC68u)); break;
+    case 8: six(P3(0x8034C3F4u)); break;
+    case 9: five(P3(0x80349C6Cu)); break;
+    case 10: theirs(P3(0x8034C95Cu), slot, how); break;
+    case 11: W32(slot - 4, R32(ctx->gpr[2] - (R8(r13 - S3(0x2459)) ? S3(0x3BAC) : S3(0x3BB0)))); theirs(P3(0x8034C770u), slot, how, slot - 4); break;
+    case 12: five(P3(0x8034A0E0u)); break;
+    case 13: five(P3(0x8034A2FCu)); break;
+    case 14: five(P3(0x8034A7C0u)); break;
+    case 15: done = Flat(ctx, line, surface, how); break;
+    case 16: case 17: six(P3(0x80349720u)); break;
+    default: six(P3(0x803499E8u)); break;
+    }
+    if (done != 1) { W32(r13 - S3(0x69D4), ~0u); W32(r13 - S3(0x69D0), ~0u); }
+    W8(r13 - S3(0x245C), 0);
+    W32(r13 - S3(0x2444), 0);
+    return true;
+}
+void Arrays(CpuContext* ctx, uint32_t model) { // 8034EF44, 8034EE30: where the model's points, normals, colours and texture places lie
+    auto set = [](uint32_t slot, uint32_t part, uint32_t at, uint32_t bytes) {
+        if (R32(kD + 4 * slot) == at && R8(kD + 0x44 + slot) == bytes) return;
+        W32(kD + 4 * slot, at); W8(kD + 0x44 + slot, bytes);
+        GX__SetArray_8016e32c(part, at, bytes);
+    };
+    if (const uint32_t at = R32(model + 8)) set(0, 9, at, 12);
+    if (const uint32_t at = R32(model + 0xC)) set(1, 10, at, R32(model + 0x7C) >> 23 & 1 ? 6 : 12);
+    if (const uint32_t at = R32(model + 0x10)) set(2, 11, at, 4);
+    if (const uint32_t at = R32(model + 0x14)) for (uint32_t i = 0; i < 8; ++i) set(4 + i, 13 + i, at, 8);
+    W32(ctx->gpr[13] - S3(0x2460), 0);
+}
+bool Model(CpuContext* ctx, uint32_t model, uint32_t how) { // 8034F840: all surfaces of a model, its two lists one after the other
+    const uint32_t r13 = ctx->gpr[13];
+    if (R8(r13 - S3(0x2438))) return false;
+    const Frame frame(ctx, 0x30);
+    const uint32_t next = 0x20 + 4 * R32(r13 - S3(0x2434));
+    if (!(R32(model + 0x7C) >> 31)) { ctx->gpr[3] = model; InvokeIndirectCpu(P3(0x8034F7BCu), ctx); if (ctx->gpr[3] == 0) return true; } // textures still loading
+    const uint32_t slot = ctx->gpr[1] + 8;
+    Bundle bundle;
+    for (const uint32_t list : {0x6Cu, 0x74u}) {
+        for (uint32_t surface = R32(model + list + 4 * R32(r13 - S3(0x2434))); surface != 0; surface = R32(surface + next)) {
+            if (const uint32_t after = R32(surface + next)) Fetch(after);
+            if (Surface(ctx, model, surface, how, &bundle)) continue;
+            bundle.Send();
+            if (NewMaterial(ctx, how, surface, model)) continue;
+            W32(slot, surface);
+            ctx->gpr[3] = how; ctx->gpr[4] = slot; ctx->gpr[5] = model;
+            InvokeIndirectCpu(P3(0x8034CED4u), ctx);
+        }
+    }
+    bundle.Send();
+    Leftovers(ctx);
+    return true;
+}
 bool TestStep([[maybe_unused]] const char* name, [[maybe_unused]] CpuContext* ctx, [[maybe_unused]] uint32_t self, [[maybe_unused]] uint32_t more) {
 #if !defined(__SWITCH__)
     static uint32_t calls[16];
@@ -2349,6 +2821,17 @@ bool TestStep([[maybe_unused]] const char* name, [[maybe_unused]] CpuContext* ct
 }
 } // namespace
 extern "C" bool Prime3_Solid(CpuContext* ctx, uint32_t self) {
+#if !defined(__SWITCH__)
+    // PRIME_MIX with PRIME_ONLY=m:bright, m:glow or m:flat: this scene hardly asks for them, so made-up ones are tried at every call of this kind
+    static const char* const only = std::getenv("PRIME_MIX") ? std::getenv("PRIME_ONLY") : nullptr;
+    static const int as = !only ? 0 : !std::strcmp(only, "m:bright") ? 1 : !std::strcmp(only, "m:glow") ? 2 : !std::strcmp(only, "m:flat") ? 3 : 0;
+    if (as && g_objects == 0) {
+        const CpuContext real = *ctx;
+        if (as == 3) { ctx->gpr[3] = R32(real.gpr[3] + 0x10) + 0x3C * real.gpr[5]; ctx->gpr[5] = real.gpr[6]; }
+        TestStep(only, ctx, as == 1 ? P3(0x8034B460u) : as == 2 ? P3(0x8034B1C4u) : P3(0x8034A53Cu), 11 + as);
+        *ctx = real;
+    }
+#endif
     if (TestStep("m:solid", ctx, self, 9)) return true;
     if (!MaterialsOn()) return false;
     const auto& r = ctx->gpr;
@@ -2368,6 +2851,51 @@ extern "C" bool Prime3_ClearGlow(CpuContext* ctx, uint32_t self) {
     const auto& r = ctx->gpr;
     ctx->gpr[3] = ClearGlow(ctx, r[3], R32(r[4]), r[5], r[6], r[7], r[8]);
     return true;
+}
+// PRIME_ONLY=m:... looks at one step alone: the pieces around it stay the game's then, or the step would never be asked for
+static bool Inside(const char* name) {
+#if !defined(__SWITCH__)
+    static const char* const only = std::getenv("PRIME_ONLY");
+    return only && std::strncmp(only, "m:", 2) == 0 && std::strcmp(only, name) != 0 && g_objects == 0;
+#else
+    (void)name; return false;
+#endif
+}
+extern "C" bool Prime3_Bright(CpuContext* ctx, uint32_t self) {
+    if (TestStep("m:bright", ctx, self, 12)) return true;
+    if (!MaterialsOn()) return false;
+    const auto& r = ctx->gpr;
+    ctx->gpr[3] = Bright(ctx, r[3], R32(r[4]), r[5], r[6], r[7]);
+    return true;
+}
+extern "C" bool Prime3_GlowOnly(CpuContext* ctx, uint32_t self) {
+    if (TestStep("m:glow", ctx, self, 13)) return true;
+    if (!MaterialsOn()) return false;
+    const auto& r = ctx->gpr;
+    ctx->gpr[3] = GlowOnly(ctx, r[3], R32(r[4]), r[5], r[6], r[7]);
+    return true;
+}
+extern "C" bool Prime3_Flat(CpuContext* ctx, uint32_t self) {
+    if (TestStep("m:flat", ctx, self, 14)) return true;
+    if (!MaterialsOn()) return false;
+    ctx->gpr[3] = Flat(ctx, ctx->gpr[3], R32(ctx->gpr[4]), ctx->gpr[5]);
+    return true;
+}
+extern "C" bool Prime3_NewMaterial(CpuContext* ctx, uint32_t self) {
+    if (TestStep("m:new", ctx, self, 5)) return true;
+    if (!MaterialsOn() || Inside("m:new")) return false;
+    return NewMaterial(ctx, ctx->gpr[3], R32(ctx->gpr[4]), ctx->gpr[5]);
+}
+extern "C" bool Prime3_Arrays(CpuContext* ctx, uint32_t self) {
+    if (TestStep("m:arrays", ctx, self, 15)) return true;
+    if (!MaterialsOn()) return false;
+    Arrays(ctx, ctx->gpr[3]);
+    return true;
+}
+extern "C" bool Prime3_Model(CpuContext* ctx, uint32_t self) {
+    if (TestStep("m:model", ctx, self, 4)) return true;
+    if (!MaterialsOn() || Inside("m:model")) return false;
+    return Model(ctx, ctx->gpr[3], ctx->gpr[4]);
 }
 extern "C" bool Prime3_Leftovers(CpuContext* ctx, uint32_t self) {
     if (TestStep("m:leftovers", ctx, self, 8)) return true;
@@ -2412,6 +2940,196 @@ extern "C" bool Prime3_Step(CpuContext* ctx, uint32_t self) {
     return true;
 }
 
+// ---- Particles drawn as flat pictures (8035BA78, after it has set everything up): four corners each. One loop in place of the nine the  ----
+// ---- game has (turned or not, moved by the effect's own share of a step or not, sorted, tinted), and the corners go out in one piece.    ----
+namespace {
+inline float Curve(float a) { // the game's own sine
+    const float y = std::bit_cast<float>(0x3FA2F983u) * a + std::bit_cast<float>(0xBECF817Au) * a * std::fabs(a);
+    return y + std::bit_cast<float>(0x3E666666u) * (y * std::fabs(y) - y);
+}
+inline uint32_t Tinted(uint32_t a, uint32_t b) { // 803E5D94
+    uint32_t c = 0;
+    for (uint32_t i = 0; i < 32; i += 8) c |= (a >> i & 0xFF) * (b >> i & 0xFF) / 255 << i;
+    return c;
+}
+void Sprites(uint32_t effect, uint32_t matrix, uint32_t order, uint32_t count, bool upright, bool moved) {
+    constexpr uint32_t kQuads = 16;
+    uint8_t out[kQuads * 4 * 24]; uint32_t n = 0;
+    const uint32_t particles = R32(effect + 0x3C), tint = R32(effect + 0x3C8), stride = 4 * R32(effect + 0x4C), places = R32(effect + 0x60) + 4 * R32(effect + 0x50);
+    const bool whole = R8(effect + 0x316) >> 3 & 1; // every particle shows the whole picture
+    const float share = RF(effect + 0x98);
+    auto word = [&](uint32_t v) { v = __builtin_bswap32(v); std::memcpy(out + n, &v, 4); n += 4; };
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t index = order ? R16(order + 0x14 * i) : i, p = particles + 0x38 * index;
+        if (order && i + 4 < count) { const uint32_t f = particles + 0x38 * R16(order + 0x14 * (i + 4)); Fetch(f); Fetch(f + 0x34); } else Fetch(p + 0x100);
+        V3 at = RV(p + 4);
+        if (moved) {
+            const V3 from = RV(p + 0x10);
+            at.x = share * (at.x - from.x) + from.x; at.y = share * (at.y - from.y) + from.y; at.z = share * (at.z - from.z) + from.z;
+        }
+        at = Turn4(matrix, at);
+        uint32_t colour = R32(p + 0x34);
+        if (tint != ~0u) colour = Tinted(colour, tint);
+        if (order) {
+            const float a = RF(order + 0x14 * i + 0x10) * static_cast<float>(colour & 0xFF);
+            colour = (colour & ~0xFFu) | (a >= 255.0f ? 255u : a > 0.0f ? static_cast<uint32_t>(a) : 0u);
+        }
+        const float size = RF(p + 0x2C), half = 0.5f * size;
+        float x[4], z[4];
+        if (upright) {
+            x[0] = half + at.x; z[0] = z[1] = half + at.z;
+            x[1] = x[2] = x[0] - size; z[2] = z[3] = z[0] - size; x[3] = x[1] + size;
+        } else {
+            constexpr float kTurn = std::bit_cast<float>(0x40C90FDBu), kHalf = std::bit_cast<float>(0x40490FDBu);
+            const float a = std::bit_cast<float>(0x3C8EFA35u) * RF(p + 0x30);
+            float b = std::bit_cast<float>(0x3FC90FDBu) + a;
+            if (!(std::fabs(b) <= kHalf)) {
+                const float turns = std::bit_cast<float>(0x3E22F983u) * b;
+                const int32_t whole0 = turns >= 2147483648.0f ? 0x7FFFFFFF : turns >= -2147483648.0f ? static_cast<int32_t>(turns) : static_cast<int32_t>(0x80000000u);
+                const float r = b - kTurn * static_cast<float>(whole0);
+                b = r - kHalf >= 0.0f ? r - kTurn : -kHalf - r >= 0.0f ? kTurn + r : r;
+            }
+            const float s = half * Curve(a), c = half * Curve(b), d = s - c, u = s + c;
+            x[0] = at.x + u; z[0] = at.z - d; x[1] = at.x + d; z[1] = at.z + u;
+            x[2] = at.x - u; z[2] = at.z + d; x[3] = at.x - d; z[3] = at.z - u;
+        }
+        uint32_t left = 0, top = 0, right = 0, bottom = 0;
+        if (!whole) { const uint32_t t = places + index * stride; left = R32(t); top = R32(t + 4); right = R32(t + 8); bottom = R32(t + 0xC); }
+        constexpr uint16_t kCorner[4] = {0x0202, 0x0002, 0x0000, 0x0200};
+        for (uint32_t k = 0; k < 4; ++k) {
+            word(std::bit_cast<uint32_t>(x[k])); word(std::bit_cast<uint32_t>(at.y)); word(std::bit_cast<uint32_t>(z[k])); word(colour);
+            if (whole) { out[n++] = static_cast<uint8_t>(kCorner[k] >> 8); out[n++] = static_cast<uint8_t>(kCorner[k]); }
+            else { word(k == 0 || k == 3 ? right : left); word(k < 2 ? bottom : top); }
+        }
+        if (n > sizeof(out) - 96) { GX_HLE_FIFO_WriteBurst(out, n); n = 0; }
+    }
+    if (n) GX_HLE_FIFO_WriteBurst(out, n);
+}
+} // namespace
+#if !defined(__SWITCH__)
+// PC test, PRIME_FAST=2 PRIME_ONLY=sprites: what goes to the graphics chip, byte by byte. The game's short loops also with made-up particles
+// (1,000 a call until PRIME_LEAVES), its long one (sorted, moving pictures) with the real ones, changed by chance with PRIME_MIX=n.
+namespace {
+struct SpriteTest {
+    uint32_t tests = 0, unequal = 0, corners = 0, kinds[16] = {}, effect = 0; double mine = 0, theirs = 0; bool open = false; Clock::time_point since;
+    std::vector<uint32_t> here; std::vector<uint8_t> effectWas, particlesWas; uint32_t seed = 88172645u;
+    uint32_t Dice(uint32_t n) { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return static_cast<uint32_t>((static_cast<uint64_t>(seed) * n) >> 32); }
+    void Watch() { g_gx.clear(); static const std::thread::id game = std::this_thread::get_id(); g_gxTrace = [](uint32_t k, uint32_t a, uint32_t b) { if (std::this_thread::get_id() == game) g_gx.insert(g_gx.end(), {k, a, b}); }; g_gxDrop = true; }
+    void Stop() { g_gxTrace = nullptr; g_gxDrop = false; }
+    void Compare(const char* what, uint32_t kind) {
+        ++tests; ++kinds[kind]; corners += here.size();
+        if (here == g_gx) return;
+        if (unequal++ < 8) { size_t k = 0; while (k < here.size() && k < g_gx.size() && here[k] == g_gx[k]) ++k; std::fprintf(stderr, "[fast] sprites %s, kind %u: %zu words here, the game %zu, first different %zu\n", what, kind, here.size(), g_gx.size(), k); }
+    }
+    void Scramble(uint32_t e, uint32_t particles, uint32_t n) {
+        W32(e + 0x98, std::bit_cast<uint32_t>(static_cast<float>(Dice(1000)) / 1000.0f));
+        W32(e + 0x3C8, Dice(3) ? Dice(0x10000) * 65521 : ~0u);
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t p = particles + 0x38 * i;
+            for (uint32_t o = 4; o < 0x1C; o += 4) W32(p + o, std::bit_cast<uint32_t>(static_cast<float>(Dice(200000)) / 7.0f - 14000.0f));
+            W32(p + 0x2C, std::bit_cast<uint32_t>(static_cast<float>(Dice(1000)) / 37.0f));
+            W32(p + 0x30, std::bit_cast<uint32_t>(static_cast<float>(Dice(40000)) / 10.0f - 2000.0f)); W32(p + 0x34, Dice(0x10000) * 65537 ^ Dice(0x10000));
+        }
+    }
+    void Report() { if (tests % 500 == 0) { std::fprintf(stderr, "[fast] sprites: %u tests, %u differ, %u words compared; %.2f us, the game's %.2f us; kinds", tests, unequal, corners, mine / tests * 1000, theirs / tests * 1000); for (uint32_t k : kinds) std::fprintf(stderr, " %u", k); std::fprintf(stderr, "\n"); } }
+    void Short(CpuContext* ctx, uint32_t frame) { // the eight short loops: tinted, upright, moved
+        static constexpr uint32_t kLoop[8] = {P3(0x8035A9F4u), P3(0x8035AE4Cu), P3(0x8035A8D8u), P3(0x8035ACCCu), P3(0x8035B2B4u), P3(0x8035B72Cu), P3(0x8035B188u), P3(0x8035B59Cu)};
+        const CpuContext real = *ctx;
+        ctx->gpr[1] = real.gpr[1] - 0x8000; W32(ctx->gpr[1], real.gpr[1]);
+        const uint32_t e = ctx->gpr[1] + 0x100, particles = e + 0x500, n = 1 + Dice(40), kind = Dice(8);
+        W32(e + 0x34, n); W32(e + 0x3C, particles); W8(e + 0x316, 8); W8(e + 0x315, 0); Scramble(e, particles, n);
+        if (kind < 4) W32(e + 0x3C8, ~0u);
+        Watch(); auto t = Clock::now(); Sprites(e, frame + 0x250, 0, n, kind >> 1 & 1, kind & 1); mine += Ms(t); here = g_gx;
+        Watch(); ctx->gpr[3] = e; ctx->gpr[4] = frame + 0x250; t = Clock::now(); InvokeIndirectCpu(kLoop[kind], ctx); theirs += Ms(t); Stop();
+        *ctx = real;
+        Compare("made up", kind); Report();
+    }
+    bool Begin(CpuContext* ctx, uint32_t e, uint32_t frame, uint32_t order, uint32_t count, bool upright, bool sorted, bool moved) {
+        static const char* const only = std::getenv("PRIME_ONLY");
+        static const bool on = Setting() == 2 && only && !std::strcmp(only, "sprites"), mix = std::getenv("PRIME_MIX") != nullptr;
+        static const uint32_t made = [] { const char* v = std::getenv("PRIME_LEAVES"); return v ? static_cast<uint32_t>(std::atoi(v)) : 0u; }();
+        if (!on) return false;
+        static uint32_t done = 0;
+        for (uint32_t i = 0; i < 1000 && done < made; ++i, ++done) Short(ctx, frame);
+        if (static_cast<int32_t>(count) <= 0) return true;
+        const uint32_t particles = R32(e + 0x3C), bytes = 0x38 * R32(e + 0x34);
+        effect = e; effectWas.assign(Memory::GetPointer(e), Memory::GetPointer(e) + 0x3D0); particlesWas.assign(Memory::GetPointer(particles), Memory::GetPointer(particles) + bytes);
+        std::vector<uint8_t> orderWas; if (sorted) orderWas.assign(Memory::GetPointer(order), Memory::GetPointer(order) + 0x14 * count);
+        const bool quickWas = !sorted && (R8(e + 0x316) & 8);
+        again = [=, movedWas = moved] { if (sorted) std::memcpy(Memory::GetPointer(order), orderWas.data(), orderWas.size()); Sprites(e, frame + 0x250, sorted ? order : 0, count, upright, quickWas ? movedWas : true); };
+        if (mix) {
+            Scramble(e, particles, R32(e + 0x34));
+            if (!(R8(e + 0x316) & 8) || Dice(2)) { W8(e + 0x316, R8(e + 0x316) & ~8u); W32(e + 0x60, particles); W32(e + 0x4C, 4); W32(e + 0x50, Dice(4)); }
+            if (sorted) for (uint32_t i = 0; i < count; ++i) W32(order + 0x14 * i + 0x10, std::bit_cast<uint32_t>(static_cast<float>(Dice(1400)) / 1000.0f - 0.1f));
+            moved = true; // the short loops were chosen by the numbers before
+            if (!sorted && (R8(e + 0x316) & 8)) { W32(e + 0x98, std::bit_cast<uint32_t>(RF(e + 0x98) * 0.5f)); return Skip(); }
+        }
+        const bool quick = !sorted && (R8(e + 0x316) & 8);
+        Watch(); const auto t = Clock::now(); Sprites(e, frame + 0x250, sorted ? order : 0, count, upright, quick ? moved : true); mine += Ms(t); here = g_gx;
+        last = 8 + (sorted ? 4 : 0) + (upright ? 2 : 0) + (quick ? 1 : 0);
+        open = true; Watch(); since = Clock::now();
+        return true;
+    }
+    bool Skip() { Restore(); return true; }
+    void Restore() { std::memcpy(Memory::GetPointer(R32(effect + 0x3C)), particlesWas.data(), particlesWas.size()); std::memcpy(Memory::GetPointer(effect), effectWas.data(), effectWas.size()); }
+    void End() { if (!open) return; theirs += Ms(since); open = false; Stop(); Compare("real", last); Restore(); again(); Report(); }
+    uint32_t last = 0; std::function<void()> again; // the corners the chip was promised
+} g_sprites;
+} // namespace
+extern "C" void Prime3_SpritesEnd() { g_sprites.End(); }
+#endif
+// r16 the effect, r31 the game's frame (the matrix at +0x250), r18 the sorted list, r19 how many, r20 none of them is turned, r24 there is a list,
+// r17 the effect stands between two steps. false for the long-drawn ones (8035A298), which stay the game's.
+extern "C" bool Prime3_Sprites([[maybe_unused]] CpuContext* ctx, uint32_t effect, uint32_t frame, uint32_t order, uint32_t count, uint32_t upright, uint32_t sorted, uint32_t moved) {
+    if (R8(effect + 0x315) & 0x10) return false;
+#if !defined(__SWITCH__)
+    if (g_sprites.Begin(ctx, effect, frame, order, count, upright != 0, sorted != 0, moved != 0)) return false;
+#endif
+    if (!MaterialsOn()) return false;
+    if (static_cast<int32_t>(count) <= 0) return true;
+    const bool quick = !sorted && (R8(effect + 0x316) & 8); // only the game's short loops leave the move out
+    Sprites(effect, frame + 0x250, sorted ? order : 0, count, upright != 0, quick ? moved != 0 : true);
+    return true;
+}
+
+// 800A28FC moves one solid body for a step, with collisions (CGameCollision::Move of Prime 1). PC: PRIME_KINDS counts who is moved and how.
+extern "C" bool Prime3_MoveBody([[maybe_unused]] CpuContext* ctx, [[maybe_unused]] uint32_t self) {
+#if !defined(__SWITCH__)
+    static bool inside = false;
+    if (!KindsOn() || inside) return false;
+    struct One { uint64_t n = 0; double ms = 0, most = 0; };
+    static std::map<std::pair<uint32_t, uint32_t>, One> kinds;
+    static uint32_t step = 0, steps = 0;
+    static double now = 0, most = 0, all = 0;
+    static std::array<uint32_t, 8> bins{};
+    const uint32_t o = ctx->gpr[4], flags = R32(o + 0x78), at = R32(ctx->gpr[3] + 0x29C);
+    const uint32_t way = !(flags & 0x08000000u) ? 4 : flags & 1 ? 1 : flags & 0x20 ? 2 : 3;
+    const uint32_t vtable = R32(o);
+    if (at != step) {
+        step = at; all += now; most = std::max(most, now);
+        ++bins[static_cast<size_t>(std::min(7.0, now * 10))];
+        now = 0;
+        if (++steps % 600 == 0) {
+            std::fprintf(stderr, "[move] %u: %.4f ms a step, most %.2f; steps by tenths of a ms:", steps / 600, all / 600, most);
+            for (uint32_t& b : bins) { std::fprintf(stderr, " %u", b); b = 0; }
+            std::fprintf(stderr, "\n");
+            for (const auto& [k, v] : kinds)
+                if (v.ms > 0.6) std::fprintf(stderr, "[move]   vtable %08X think %08X way %u: %.2f a step, %.4f ms a step, each %.4f, most %.3f\n", k.first, R32(k.first + 0x14), k.second, v.n / 600.0, v.ms / 600, v.ms / static_cast<double>(v.n), v.most);
+            kinds.clear(); all = most = 0;
+        }
+    }
+    inside = true;
+    const auto t = Clock::now();
+    InvokeIndirectCpu(self, ctx);
+    const double ms = Ms(t);
+    inside = false;
+    One& k = kinds[{vtable, way}];
+    ++k.n; k.ms += ms; k.most = std::max(k.most, ms); now += ms;
+    return true;
+#else
+    return false;
+#endif
+}
 extern "C" bool Prime3_WalkObjects(CpuContext* ctx, uint32_t self) {
     static uint32_t calls = 0;
     if (BothWays("objects", ctx, self, 5, calls)) return true;
@@ -2421,6 +3139,42 @@ extern "C" bool Prime3_TouchObjects(CpuContext* ctx, uint32_t self) {
     static uint32_t calls = 0;
     if (BothWays("touch", ctx, self, 10, calls)) return true;
     return ObjectsOn() && TouchObjects(ctx);
+}
+extern "C" bool Prime3_NearList(CpuContext* ctx, uint32_t self) {
+    static uint32_t calls = 0;
+    if (BothWays("nearlist", ctx, self, 200, calls)) return true;
+    if (!ObjectsOn() || !TouchOn()) return false;
+    NearList(ctx, ctx->gpr[3], ctx->gpr[4], ctx->gpr[5], ctx->gpr[6]);
+    return true;
+}
+extern "C" bool Prime3_BoxMeetsBox(CpuContext* ctx, [[maybe_unused]] uint32_t self) {
+    if (!ObjectsOn() || !TouchOn()) return false;
+#if !defined(__SWITCH__)
+    if (Setting() == 2 && g_objects == 0) { // both, on real boxes and on ones moved about at random
+        static uint32_t calls = 0, unequal = 0, yes = 0, seed = 1;
+        const uint32_t a = ctx->gpr[3], b = ctx->gpr[4], own = ctx->gpr[1] - 0x400;
+        for (int k = 0; k < 20; ++k) {
+            uint32_t box = b;
+            if (k) {
+                box = own;
+                auto dice = [&] { seed = seed * 1664525u + 1013904223u; return static_cast<float>(seed >> 12) / 1048576.0f - 0.5f; };
+                for (uint32_t i = 0; i < 3; ++i) {
+                    const float size = RF(a + 0x30) + RF(a + 0x34) + RF(a + 0x38), c = RF(a + 0xC + 16 * i) + 2.5f * size * dice(), h = size * std::fabs(dice());
+                    WF(own + 4 * i, c - h); WF(own + 12 + 4 * i, c + h);
+                }
+            }
+            CpuContext c = *ctx;
+            const bool mine = BoxMeetsBox(a, box);
+            c.gpr[4] = box; c.gpr[1] = own - 0x40; W32(c.gpr[1], ctx->gpr[1]);
+            g_objects = 2; InvokeIndirectCpu(self, &c); g_objects = 0;
+            yes += mine;
+            if (mine != (c.gpr[3] != 0) && ++unequal < 6) std::fprintf(stderr, "[fast] boxes: %d here, the game %u\n", mine, c.gpr[3]);
+            if (++calls % 20000 == 0) std::fprintf(stderr, "[fast] boxes: %u pairs, %u meet, %u differ\n", calls, yes, unequal);
+        }
+    }
+#endif
+    ctx->gpr[3] = BoxMeetsBox(ctx->gpr[3], ctx->gpr[4]);
+    return true;
 }
 extern "C" bool Prime3_Near(CpuContext* ctx, uint32_t self) {
     static uint32_t calls = 0;
@@ -2996,4 +3750,688 @@ extern "C" bool Prime3_FilterTest(CpuContext* ctx, uint32_t self) {
 #else
     (void)ctx; (void)self; return false;
 #endif
+}
+
+// ---- Small functions many parts of the game share: the square root, whether a box is in view, the search in a ring of memory blocks. ----
+namespace {
+// PC only: PRIME_FAST=2 runs the game's version at every call as well; PRIME_LEAVES=n tries n made-up inputs for the first two first.
+struct Leaf { const char* name; uint64_t calls = 0, unequal = 0; bool inside = false; };
+#if !defined(__SWITCH__)
+void Tell(Leaf& l, bool same, const std::string& what) {
+    if (!same && ++l.unequal <= 8) std::fprintf(stderr, "[fast] %s: %s\n", l.name, what.c_str());
+    if (++l.calls % 100000 == 0 || l.calls == 1000 || l.calls == 10000) std::fprintf(stderr, "[fast] %s: %llu tests, %llu differ\n", l.name, static_cast<unsigned long long>(l.calls), static_cast<unsigned long long>(l.unequal));
+}
+uint32_t MadeUp() { static const uint32_t n = [] { const char* v = std::getenv("PRIME_LEAVES"); return v ? static_cast<uint32_t>(std::atoi(v)) : 0u; }(); return n; }
+struct Dice { uint64_t s; uint64_t operator()() { s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s; } };
+#endif
+inline bool RootOf(double in, double& out) { // ordinary numbers above zero; the game keeps the rest (it notes an error for those below)
+    const uint32_t high = static_cast<uint32_t>(std::bit_cast<uint64_t>(in) >> 32);
+    if (high - 0x00100000u >= 0x7FF00000u - 0x00100000u) return false;
+    out = __builtin_sqrt(in); // correctly rounded, as the game's bit by bit one is
+    return true;
+}
+inline bool InView(uint32_t planes, uint32_t box) {
+    float low[3], high[3];
+    for (uint32_t k = 0; k < 3; ++k) { low[k] = RF(box + 4 * k); high[k] = RF(box + 12 + 4 * k); }
+    const int32_t n = static_cast<int32_t>(R32(planes));
+    for (int32_t i = 0; i < n; ++i) {
+        const uint32_t p = planes + 4 + 16 * static_cast<uint32_t>(i);
+        const float a = RF(p), b = RF(p + 4), c = RF(p + 8);
+        const float x = a * (a >= 0.0f ? low[0] : high[0]), y = b * (b >= 0.0f ? low[1] : high[1]), z = c * (c >= 0.0f ? low[2] : high[2]);
+        const float xy = x + y, all = z + xy;
+        if (all >= RF(p + 12)) return false;
+    }
+    return true;
+}
+constexpr uint32_t kNone = 0xFFFFFFFFu;
+// A block starts with a byte: the highest bit says taken, the others its length, or 127: the length is in the next four bytes.
+inline uint32_t FirstFit(uint32_t ring, uint32_t need) {
+    const uint32_t base = R32(ring), end = R32(ring + 4), from = R32(ring + 0x10);
+    uint32_t at = from;
+    do {
+        const uint32_t head = R8(base + at), small = head & 0x7F, size = small == 0x7F ? R32(base + at + 1) : small;
+        if (!(head & 0x80) && size >= need) return at;
+        at += size;
+        if (at >= end) at = 0;
+    } while (at != from);
+    return kNone;
+}
+} // namespace
+// 802FEFC4: sqrt(f1)
+extern "C" bool Prime3_Root(CpuContext* ctx, [[maybe_unused]] uint32_t self) {
+#if !defined(__SWITCH__)
+    static Leaf l{"root"};
+    if (l.inside) return false;
+    if (Setting() == 2) {
+        auto one = [&](double in) {
+            double mine = 0; const bool can = RootOf(in, mine);
+            ctx->fpr[1].d = in; InvokeIndirectCpu(self, ctx);
+            const uint64_t g = std::bit_cast<uint64_t>(ctx->fpr[1].d), h = std::bit_cast<uint64_t>(mine);
+            char t[120]; std::snprintf(t, sizeof t, "of %016llX the game %016llX, here %016llX", (unsigned long long)std::bit_cast<uint64_t>(in), (unsigned long long)g, (unsigned long long)h);
+            Tell(l, !can || g == h, t);
+        };
+        l.inside = true;
+        if (l.calls == 0 && MadeUp()) {
+            const CpuContext kept = *ctx; Dice d{0x9E3779B97F4A7C15ull};
+            for (uint32_t i = 0; i < MadeUp(); ++i) {
+                uint64_t v = d() & 0x7FFFFFFFFFFFFFFFull; // anything; squares and their neighbours, where the rounding is hardest
+                if (i % 3 == 1) { const double r = static_cast<double>(d() >> 38); v = std::bit_cast<uint64_t>(r * r) + (i / 3) % 3 - 1; }
+                if (i % 3 == 2) v = std::bit_cast<uint64_t>(static_cast<double>(static_cast<float>(d() >> 40) / 4096.0f));
+                one(std::bit_cast<double>(v));
+            }
+            *ctx = kept;
+        }
+        one(ctx->fpr[1].d);
+        l.inside = false;
+        return true;
+    }
+#endif
+    if (Mode() == 0) return false;
+    double out;
+    if (!RootOf(ctx->fpr[1].d, out)) return false;
+    ctx->fpr[1].d = out;
+    return true;
+}
+// 8036D8E4: whether the box r4 (lowest corner, highest corner) reaches into the space between the planes r3 (how many, then four numbers each)
+extern "C" bool Prime3_InView(CpuContext* ctx, [[maybe_unused]] uint32_t self) {
+#if !defined(__SWITCH__)
+    static Leaf l{"inview"};
+    static uint64_t yes = 0;
+    if (l.inside) return false;
+    if (Setting() == 2) {
+        auto one = [&](uint32_t planes, uint32_t box) {
+            const bool mine = InView(planes, box);
+            ctx->gpr[3] = planes; ctx->gpr[4] = box; InvokeIndirectCpu(self, ctx);
+            yes += mine;
+            Tell(l, ctx->gpr[3] == static_cast<uint32_t>(mine), "the game " + std::to_string(ctx->gpr[3]) + ", here " + std::to_string(mine));
+        };
+        l.inside = true;
+        if (l.calls == 0 && MadeUp()) {
+            const CpuContext kept = *ctx; Dice d{0xD1B54A32D192ED03ull};
+            const uint32_t at = (ctx->gpr[1] - 0x4000) & ~31u;
+            for (uint32_t i = 0; i < MadeUp(); ++i) {
+                auto number = [&] { const uint64_t v = d(); return v % 97 == 0 ? static_cast<uint32_t>(v >> 32) : v % 23 == 0 ? static_cast<uint32_t>(v >> 63) << 31 : std::bit_cast<uint32_t>(static_cast<float>(static_cast<int32_t>(v >> 44) - 524288) / 65536.0f); };
+                const uint32_t n = static_cast<uint32_t>(d() % 7);
+                W32(at, n);
+                for (uint32_t k = 0; k < 4 * n; ++k) W32(at + 4 + 4 * k, number());
+                for (uint32_t k = 0; k < 6; ++k) W32(at + 0x80 + 4 * k, number());
+                one(at, at + 0x80);
+            }
+            std::fprintf(stderr, "[fast] inview: made-up ones %llu, in view %llu\n", static_cast<unsigned long long>(l.calls), static_cast<unsigned long long>(yes));
+            *ctx = kept;
+        }
+        one(ctx->gpr[3], ctx->gpr[4]);
+        l.inside = false;
+        return true;
+    }
+#endif
+    if (Mode() == 0) return false;
+    ctx->gpr[3] = InView(ctx->gpr[3], ctx->gpr[4]);
+    return true;
+}
+// 80380294: memory of r4 bytes from the ring r3. Only the search is done here; the game's version then starts at the block found.
+extern "C" bool Prime3_RingFind(CpuContext* ctx, [[maybe_unused]] uint32_t self) {
+    const uint32_t ring = ctx->gpr[3], need = ctx->gpr[4];
+#if !defined(__SWITCH__)
+    static Leaf l{"ring"};
+    if (l.inside) return false;
+    if (Setting() == 2) {
+        static uint64_t none = 0, moved = 0;
+        auto one = [&](uint32_t r, uint32_t want) {
+            const uint32_t mine = want > R32(r + 8) ? kNone : FirstFit(r, want);
+            none += mine == kNone; moved += mine != kNone && mine != R32(r + 0x10);
+            ctx->gpr[3] = r; ctx->gpr[4] = want; InvokeIndirectCpu(self, ctx);
+            char t[120]; std::snprintf(t, sizeof t, "%u bytes: the game %X, here %X", want, ctx->gpr[3], mine);
+            Tell(l, ctx->gpr[3] == mine, t);
+        };
+        l.inside = true;
+        if (l.calls == 0 && MadeUp()) {
+            const CpuContext kept = *ctx; Dice d{0x94D049BB133111EBull};
+            const uint32_t at = (ctx->gpr[1] - 0x8000) & ~31u, base = at + 0x40; // on the unused part of the stack
+            for (uint32_t i = 0; i < MadeUp() / 20; ++i) {
+                uint32_t starts[256], n = 0, free = 0, end = 0;
+                for (const uint32_t blocks = 1 + static_cast<uint32_t>(d() % 40); n < blocks;) {
+                    const bool wide = d() % 3 == 0, taken = d() % 2; const uint32_t size = wide ? 5 + static_cast<uint32_t>(d() % 400) : 5 + static_cast<uint32_t>(d() % 122);
+                    starts[n++] = end; W8(base + end, (taken ? 0x80 : 0) | (wide ? 0x7F : size)); if (wide) W32(base + end + 1, size);
+                    free += taken ? 0 : size; end += size;
+                }
+                W32(at, base); W32(at + 4, end); W32(at + 8, free); W32(at + 0xC, 0); W32(at + 0x10, starts[d() % n]);
+                for (uint32_t k = 0; k < 3; ++k) one(at, 5 + static_cast<uint32_t>(d() % 200)); // the blocks change each time
+            }
+            std::fprintf(stderr, "[fast] ring: made-up ones %llu, %llu not at once, %llu no room\n", static_cast<unsigned long long>(l.calls), static_cast<unsigned long long>(moved), static_cast<unsigned long long>(none));
+            *ctx = kept;
+        }
+        one(ring, need);
+        l.inside = false;
+        return true;
+    }
+#endif
+    if (Mode() == 0 || need > R32(ring + 8)) return false;
+    const uint32_t at = FirstFit(ring, need);
+    if (at == kNone) { ctx->gpr[3] = kNone; return true; }
+    if (at != R32(ring + 0x10)) W32(ring + 0x10, at);
+    return false;
+}
+// ---- Collision: rays through the level's tree of triangles, boxes against boxes and triangles (NOTES.md "Collision"). The same as Prime 1's
+// CAreaOctTree, CollisionUtil and CMetroidAreaCollider; every step is rounded and ordered as the game does it. ----
+namespace {
+#if !defined(__SWITCH__)
+uint32_t g_ways[40]; // PC test: which ways through the tree were taken
+#define WENT(i) ++g_ways[i]
+#else
+#define WENT(i) (void)0
+#endif
+bool g_plain = false; // PC test: the game's own version is running, without the pieces below
+struct Ray { float at[3], to[3]; };
+struct Tri { float a[3], b[3], c[3]; uint32_t low, high; };
+struct TreeNode { float lo[3], hi[3]; uint32_t data, owner, kind; }; // kind 1: eight parts, 2: triangles, 0: nothing
+struct Sieve { uint32_t in0, in1, out0, out1, kind; };
+struct Hit { int state = 0; bool valid = false; float t = 0.0f; Tri tri; }; // state 0: nothing written, 1: back to none, 2: a triangle
+inline void RF3(uint32_t a, float* v) { v[0] = RF(a); v[1] = RF(a + 4); v[2] = RF(a + 8); }
+inline Ray ReadRay(uint32_t a) { Ray r; RF3(a, r.at); RF3(a + 12, r.to); return r; }
+inline TreeNode ReadNode(uint32_t a) { TreeNode n; RF3(a, n.lo); RF3(a + 12, n.hi); n.data = R32(a + 24); n.owner = R32(a + 28); n.kind = R32(a + 32); return n; }
+inline void WriteNode(uint32_t a, const TreeNode& n) {
+    for (uint32_t i = 0; i < 3; ++i) { WF(a + 4 * i, n.lo[i]); WF(a + 12 + 4 * i, n.hi[i]); }
+    W32(a + 24, n.data); W32(a + 28, n.owner); W32(a + 32, n.kind);
+}
+inline Sieve ReadSieve(uint32_t a) { return {R32(a), R32(a + 4), R32(a + 8), R32(a + 12), R32(a + 16)}; }
+inline bool Passes(const Sieve& s, uint32_t m0, uint32_t m1) { // 80309D1C
+    const bool in = ((s.in0 & m0) | (s.in1 & m1)) != 0, out = ((s.out0 & m0) | (s.out1 & m1)) != 0;
+    return s.kind == 1 ? in : s.kind == 2 ? !out : s.kind == 3 ? in && !out : s.kind != 4;
+}
+inline Tri Triangle(uint32_t owner, uint32_t index) { // 804A4430
+    const uint32_t surface = R32(owner + 16) + 8 * R8(R32(owner + 28) + index), edges = R32(owner + 36) + 6 * index, pairs = R32(owner + 32), places = R32(owner + 44);
+    const uint32_t one = pairs + 4 * R16(edges), two = pairs + 4 * R16(edges + 2);
+    Tri t; t.low = R32(surface); t.high = R32(surface + 4);
+    const uint32_t turned = t.high & 0x01000000 ? 2 : 0;
+    RF3(places + 12 * R16(one + turned), t.a); RF3(places + 12 * R16(one + 2 - turned), t.b); RF3(places + 12 * R16(two + 2 - turned), t.c);
+    return t;
+}
+inline uint32_t ChildKind(const TreeNode& n, uint32_t i) { return R16(n.data) >> (2 * i) & 3; }
+inline TreeNode Child(const TreeNode& n, uint32_t i, uint32_t kind, const float* mid) { // 804B7C3C
+    TreeNode c; c.data = n.data + R32(n.data + 4 + 4 * i) + 0x24; c.owner = n.owner; c.kind = kind;
+    if (kind == 2) { RF3(c.data, c.lo); RF3(c.data + 12, c.hi); return c; }
+    for (uint32_t k = 0; k < 3; ++k) { const bool upper = i >> k & 1; c.lo[k] = upper ? mid[k] : n.lo[k]; c.hi[k] = upper ? n.hi[k] : mid[k]; }
+    return c;
+}
+inline void Middle(const TreeNode& n, float* mid) { for (uint32_t k = 0; k < 3; ++k) { const float s = n.lo[k] + n.hi[k]; mid[k] = 0.5f * s; } }
+inline bool NearZero(float v) { return std::fabs(v) <= 9.999999747378752e-05f; }
+inline bool RayBox(const float* lo, const float* hi, const Ray& r, float& from, float& till) { // 8049C6BC
+    from = -3.4028234663852886e+38f; till = 3.4028234663852886e+38f;
+    for (uint32_t k = 0; k < 3; ++k) {
+        const float n = r.to[k], p = r.at[k];
+        if (NearZero(n)) { if (p < lo[k] || p > hi[k]) return false; continue; }
+        const float over = 1.0f / n, low = lo[k] - p, high = hi[k] - p;
+        if (n < 0.0f) {
+            if (high < from * n) from = high * over;
+            if (low > till * n) till = low * over;
+        } else {
+            if (low > from * n) from = low * over;
+            if (high < till * n) till = high * over;
+        }
+    }
+    return from <= till;
+}
+inline bool Meets(const Ray& r, const Tri& s, float low, float high, float& t) { // the ray and one triangle, low <= t < high
+    const float ax = s.c[0] - s.a[0], ay = s.c[1] - s.a[1], az = s.c[2] - s.a[2], bx = s.b[0] - s.a[0], by = s.b[1] - s.a[1], bz = s.b[2] - s.a[2];
+    const float nx = r.to[0], ny = r.to[1], nz = r.to[2];
+    const float px = ny * az - ay * nz, py = nz * ax - az * nx, pz = nx * ay - ax * ny;
+    const float det = bz * pz + (bx * px + by * py);
+    if (std::fabs(det) < 1.1920928955078125e-06f) return false;
+    const float over = 1.0f / det, rx = r.at[0] - s.a[0], ry = r.at[1] - s.a[1], rz = r.at[2] - s.a[2];
+    const float u = over * (rz * pz + (rx * px + ry * py));
+    if (u < 0.0f || u > 1.0f) return false;
+    const float qx = ry * bz - by * rz, qy = rz * bx - bz * rx, qz = rx * by - bx * ry;
+    t = over * (qz * az + (qx * ax + qy * ay));
+    if (t >= high || t < low) return false;
+    const float v = over * (qz * nz + (qx * nx + qy * ny));
+    return !(v < 0.0f) && !(u + v > 1.0f);
+}
+inline bool Span(float from, float till, float most, float& low, float& high) {
+    low = 0.9999880790710449f * from; high = 1.0000119209289551f * till;
+    if (most == 0.0f) return true;
+    if (low < 0.0f) low = 0.0f;
+    if (high > most) high = most;
+    return !(low > high);
+}
+struct Way { Ray ray; Sieve sieve; float over[3]; float most; };
+bool RayFree(const TreeNode& n, const Way& w, float from, float till) { // 8049CA4C: whether nothing is in the way
+    float low, high;
+    if (!Span(from, till, w.most, low, high)) return true;
+    if (n.kind == 2) {
+        const uint32_t count = R16(n.data + 24);
+        for (uint32_t i = 0; i < count; ++i) {
+            const Tri s = Triangle(n.owner, R16(n.data + 26 + 2 * i)); float t;
+            if (Meets(w.ray, s, low, high, t) && Passes(w.sieve, s.low, s.high)) return false;
+        }
+        return true;
+    }
+    if (n.kind != 1) return true;
+    if (R16(n.data) == 10) { // only two parts, both with triangles
+        WENT(16);
+        for (uint32_t i = 0; i < 2; ++i) {
+            const TreeNode c = Child(n, i, 2, nullptr); float a, b;
+            if (RayBox(c.lo, c.hi, w.ray, a, b) && !RayFree(c, w, a, b)) return false;
+        }
+        return true;
+    }
+    float mid[3], cross[3]; Middle(n, mid);
+    uint32_t first = 0, last = 0, order = 0;
+    for (uint32_t k = 0; k < 3; ++k) cross[k] = w.over[k] * (mid[k] - w.ray.at[k]);
+    for (uint32_t k = 0; k < 3; ++k) {
+        const float a = from * w.ray.to[k], b = till * w.ray.to[k];
+        if (w.ray.at[k] + a >= mid[k]) first |= 1u << k;
+        if (w.ray.at[k] + b >= mid[k]) last |= 1u << k;
+        if (cross[k] < cross[k == 2 ? 0 : k + 1]) order |= 1u << k;
+    }
+    static constexpr uint8_t kWhich[8][8] = {{0, 1, 2, 4, 5, 6, 8, 10}, {0, 1, 2, 3, 5, 6, 8, 10}, {0, 1, 2, 4, 5, 6, 9, 11}, {0, 1, 2, 3, 5, 6, 9, 12},
+                                             {0, 1, 2, 4, 5, 7, 8, 13}, {0, 1, 2, 3, 5, 7, 8, 14}, {0, 1, 2, 4, 5, 7, 9, 15}, {0, 1, 2, 3, 5, 7, 9, 15}};
+    static constexpr uint8_t kSteps[16][4] = {{0, 0, 0, 0}, {1, 0, 0, 0}, {1, 1, 0, 0}, {2, 0, 1, 0}, {2, 1, 0, 0}, {1, 2, 0, 0}, {2, 0, 2, 0}, {2, 2, 0, 0},
+                                              {2, 2, 1, 0}, {2, 1, 2, 0}, {3, 0, 2, 1}, {3, 1, 0, 2}, {3, 0, 1, 2}, {3, 2, 1, 0}, {3, 2, 0, 1}, {3, 1, 2, 0}};
+    const uint32_t which = kWhich[order][first ^ last]; WENT(which);
+    const uint8_t* step = kSteps[which];
+    uint32_t at = first; float a = from;
+    for (uint32_t i = 0; i <= step[0]; ++i) {
+        const float b = i < step[0] ? cross[step[1 + i]] : till;
+        if (b > low && a <= b) {
+            const uint32_t kind = ChildKind(n, at);
+            if (kind != 0 && !RayFree(Child(n, at, kind, mid), w, a, b)) return false;
+        }
+        if (i < step[0]) at ^= 1u << step[1 + i];
+        a = b;
+    }
+    return true;
+}
+inline void None(Hit& h) { h.state = 1; h.valid = false; h.t = 0.0f; }
+void RayHit(const TreeNode& n, const Way& w, Hit& out, float from, float till) { // 8049D2D4: the nearest triangle in the way
+    float low, high;
+    if (!Span(from, till, w.most, low, high)) return;
+    if (n.kind == 2) {
+        const uint32_t count = R16(n.data + 24);
+        for (uint32_t i = 0; i < count; ++i) {
+            const Tri s = Triangle(n.owner, R16(n.data + 26 + 2 * i)); float t;
+            if (Meets(w.ray, s, low, high, t) && Passes(w.sieve, s.low, s.high) && t <= high) { high = t; out.state = 2; out.valid = true; out.t = t; out.tri = s; }
+        }
+        return;
+    }
+    if (n.kind != 1) return;
+    if (R16(n.data) == 10) {
+        WENT(17);
+        Hit both[2];
+        for (uint32_t i = 0; i < 2; ++i) {
+            const TreeNode c = Child(n, i, 2, nullptr); float a, b;
+            if (RayBox(c.lo, c.hi, w.ray, a, b)) RayHit(c, w, both[i], a, b);
+        }
+        if (!both[0].valid && !both[1].valid) { None(out); return; }
+        out = both[0].valid && (!both[1].valid || both[0].t < both[1].t) ? both[0] : both[1];
+        if (out.t > high) None(out);
+        return;
+    }
+    float mid[3], cross[3] = {0.0f, 0.0f, 0.0f}; Middle(n, mid);
+    int order[4] = {-1, -1, -1, 0}, count = 0; uint32_t at = 0;
+    for (int k = 0; k < 3; ++k) {
+        const float f = from * w.ray.to[k], g = till * w.ray.to[k], a = w.ray.at[k] + f, b = w.ray.at[k] + g;
+        if (a >= mid[k]) at |= 1u << k;
+        if (((a < mid[k] && b > mid[k]) || (b < mid[k] && a > mid[k])) && !NearZero(w.ray.to[k])) { cross[k] = w.over[k] * (mid[k] - w.ray.at[k]); order[count++] = k; }
+    }
+    WENT(26 + count);
+    if (count == 2) {
+        if (cross[order[1]] < cross[order[0]]) std::swap(order[0], order[1]);
+    } else if (count == 3) {
+        const bool xy = cross[0] < cross[1], xz = cross[0] < cross[2], yz = cross[1] < cross[2];
+        static constexpr int8_t kOrder[6][3] = {{2, 0, 1}, {0, 1, 2}, {0, 2, 1}, {2, 1, 0}, {1, 0, 2}, {1, 2, 0}};
+        const int turn = xy ? (!xz ? 0 : yz ? 1 : 2) : (!yz ? 3 : xz ? 4 : 5); WENT(20 + turn);
+        const int8_t* o = kOrder[turn];
+        for (int k = 0; k < 3; ++k) order[k] = o[k];
+    }
+    float a = from;
+    for (int i = -1; i < count; ++i) {
+        if (i >= 0) at ^= 1u << order[i];
+        const float b = i < count - 1 ? cross[order[i + 1]] : till;
+        if (b > low && a <= b) {
+            const uint32_t kind = ChildKind(n, at);
+            if (kind != 0) RayHit(Child(n, at, kind, mid), w, out, a, b);
+            if (out.valid) { if (out.t > high) { WENT(31); None(out); } return; }
+        }
+        a = b;
+    }
+}
+inline bool BoxesMeet(uint32_t one, uint32_t two) { // 8030AEE4: two turned boxes, a matrix (3x4) and half the size each
+    float a[3][4], b[3][4], ha[3], hb[3], t[3], r[3][3], s[3][3];
+    for (uint32_t i = 0; i < 3; ++i) { for (uint32_t k = 0; k < 4; ++k) { a[i][k] = RF(one + 16 * i + 4 * k); b[i][k] = RF(two + 16 * i + 4 * k); } ha[i] = RF(one + 48 + 4 * i); hb[i] = RF(two + 48 + 4 * i); }
+    constexpr float e = 1.1920928955078125e-07f;
+    const float dx = b[0][3] - a[0][3], dy = b[1][3] - a[1][3], dz = b[2][3] - a[2][3];
+    for (uint32_t i = 0; i < 3; ++i) {
+        t[i] = dz * a[2][i] + (dx * a[0][i] + dy * a[1][i]);
+        for (uint32_t k = 0; k < 3; ++k) { r[i][k] = a[2][i] * b[2][k] + (a[0][i] * b[0][k] + a[1][i] * b[1][k]); s[i][k] = std::fabs(r[i][k]); }
+    }
+    for (uint32_t i = 0; i < 3; ++i) if (std::fabs(t[i]) > e + (ha[i] + (hb[2] * s[i][2] + (hb[0] * s[i][0] + hb[1] * s[i][1])))) return false;
+    for (uint32_t k = 0; k < 3; ++k) if (std::fabs(r[2][k] * t[2] + (r[0][k] * t[0] + r[1][k] * t[1])) > e + ((ha[2] * s[2][k] + (ha[0] * s[0][k] + ha[1] * s[1][k])) + hb[k])) return false;
+    for (uint32_t i = 0; i < 3; ++i) {
+        const uint32_t p = i == 0 ? 1 : 0, q = i == 2 ? 1 : 2, u = i == 2 ? 0 : i + 1, v = i == 0 ? 2 : i - 1; // u, v: the two after i
+        for (uint32_t k = 0; k < 3; ++k) {
+            const uint32_t x = k == 0 ? 1 : 0, y = k == 2 ? 1 : 2;
+            const float mine = ha[p] * s[q][k] + ha[q] * s[p][k], other = hb[x] * s[i][y] + hb[y] * s[i][x], apart = r[u][k] * t[v] - r[v][k] * t[u];
+            if (std::fabs(apart) > e + (mine + other)) return false;
+        }
+    }
+    return true;
+}
+inline bool Apart(float p, float q, float reach) { const bool l = p < q; return (l ? p : q) > reach || (l ? q : p) < -reach; }
+inline bool TriangleBox(const float* mid, const float* half, const float* a, const float* b, const float* c) { // 8030FBD0
+    float v0[3], v1[3], v2[3], e[3][3];
+    for (uint32_t k = 0; k < 3; ++k) { v0[k] = a[k] - mid[k]; v1[k] = b[k] - mid[k]; v2[k] = c[k] - mid[k]; }
+    for (uint32_t k = 0; k < 3; ++k) { e[0][k] = v1[k] - v0[k]; e[1][k] = v2[k] - v1[k]; e[2][k] = v0[k] - v2[k]; }
+    for (uint32_t i = 0; i < 3; ++i) {
+        const float x = e[i][0], y = e[i][1], z = e[i][2], fx = std::fabs(x), fy = std::fabs(y), fz = std::fabs(z);
+        const float* p = i == 2 ? v1 : v2;
+        if (Apart(z * v0[1] - y * v0[2], z * p[1] - y * p[2], fz * half[1] + fy * half[2])) return false;
+        if (Apart(x * v0[2] - z * v0[0], x * p[2] - z * p[0], fz * half[0] + fx * half[2])) return false;
+        const float *q = i == 1 ? v0 : v1, *r = i == 1 ? v1 : v2;
+        if (Apart(y * q[0] - x * q[1], y * r[0] - x * r[1], fy * half[0] + fx * half[1])) return false;
+    }
+    for (uint32_t k = 0; k < 3; ++k) {
+        float low = v0[k], high = v0[k];
+        if (v1[k] < low) low = v1[k];
+        if (v1[k] > high) high = v1[k];
+        if (v2[k] < low) low = v2[k];
+        if (v2[k] > high) high = v2[k];
+        if (low > half[k] || high < -half[k]) return false;
+    }
+    const float n[3] = {e[0][1] * e[1][2] - e[0][2] * e[1][1], e[0][2] * e[1][0] - e[0][0] * e[1][2], e[0][0] * e[1][1] - e[0][1] * e[1][0]};
+    const float d = -(n[2] * v0[2] + (n[0] * v0[0] + n[1] * v0[1]));
+    float near[3], far[3];
+    for (uint32_t k = 0; k < 3; ++k) { const bool up = n[k] > 0.0f; near[k] = up ? -half[k] : half[k]; far[k] = up ? half[k] : -half[k]; }
+    if (d + (n[2] * near[2] + (n[0] * near[0] + n[1] * near[1])) > 0.0f) return false;
+    return d + (n[2] * far[2] + (n[0] * far[0] + n[1] * far[1])) >= 0.0f;
+}
+inline Way ReadWay(uint32_t ray, uint32_t sieve, uint32_t over, double most) { Way w; w.ray = ReadRay(ray); w.sieve = ReadSieve(sieve); RF3(over, w.over); w.most = static_cast<float>(most); return w; }
+inline Hit ReadHit(uint32_t out) { Hit h; h.valid = R8(out + 64) != 0; h.t = RF(out + 68); return h; }
+void WriteHit(CpuContext* ctx, uint32_t out, const Hit& h) {
+    if (h.state == 0) return;
+    if (h.state == 1) { for (uint32_t i = 0; i < 3; ++i) W32(out + 4 * i, R32(P3(0x80587970u) + 4 * i)); W32(out + 12, 0); W8(out + 64, 0); WF(out + 68, h.t); return; }
+    for (uint32_t i = 0; i < 3; ++i) { WF(out + 16 + 4 * i, h.tri.a[i]); WF(out + 28 + 4 * i, h.tri.b[i]); WF(out + 40 + 4 * i, h.tri.c[i]); }
+    W32(out + 56, h.tri.low); W32(out + 60, h.tri.high); W8(out + 64, 1); WF(out + 68, h.t);
+    ctx->gpr[3] = out; ctx->gpr[4] = out + 16; InvokeIndirectCpu(P3(0x804A4DDCu), ctx); // its plane
+}
+struct Plainly { Plainly() { g_plain = true; } ~Plainly() { g_plain = false; } };
+#if !defined(__SWITCH__)
+struct Lower { CpuContext* ctx; uint32_t sp; Lower(CpuContext* c, uint32_t n) : ctx(c), sp(c->gpr[1]) { c->gpr[1] -= n; } ~Lower() { ctx->gpr[1] = sp; } }; // room on the stack
+inline float Around1(Dice& d) { return static_cast<float>(static_cast<int32_t>(d() >> 44) - 524288) / 524288.0f; } // -1 to 1
+double g_ours = 0, g_games = 0; // ns
+template <class F> double Timed(F&& f) { const auto a = std::chrono::steady_clock::now(); f(); return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - a).count(); }
+#endif
+} // namespace
+// 8049CA4C: whether the ray r4 meets nothing in the node r3 that the filter r5 lets through; r6: 1 / direction, f1 to f2: the part of the ray, f3: its length or 0
+extern "C" bool Prime3_RayFree(CpuContext* ctx, [[maybe_unused]] uint32_t self) {
+    if (g_plain) return false;
+    auto mine = [ctx] { return RayFree(ReadNode(ctx->gpr[3]), ReadWay(ctx->gpr[4], ctx->gpr[5], ctx->gpr[6], ctx->fpr[3].d), static_cast<float>(ctx->fpr[1].d), static_cast<float>(ctx->fpr[2].d)); };
+#if !defined(__SWITCH__)
+    if (Setting() == 2) {
+        static Leaf l{"ray free"};
+        const bool m = mine(); { Plainly p; InvokeIndirectCpu(self, ctx); }
+        Tell(l, ctx->gpr[3] == static_cast<uint32_t>(m), "the game " + std::to_string(ctx->gpr[3]) + ", here " + std::to_string(m));
+        return true;
+    }
+#endif
+    if (Mode() == 0) return false;
+    ctx->gpr[3] = mine();
+    return true;
+}
+#if !defined(__SWITCH__)
+namespace {
+bool SameHit(uint32_t a, uint32_t b, std::string& what) { // 52 to 55 are never filled by the game
+    const bool valid = R8(a + 64) != 0;
+    bool same = valid == (R8(b + 64) != 0) && R32(a + 68) == R32(b + 68);
+    for (uint32_t i = 0; i < 64; i += 4) if ((i < 16 || valid) && i != 52) same = same && R32(a + i) == R32(b + i);
+    if (!same) for (uint32_t i = 0; i < 72; i += 4) { char t[40]; std::snprintf(t, sizeof t, " %u:%08X/%08X", i, R32(a + i), R32(b + i)); if (R32(a + i) != R32(b + i)) what += t; }
+    return same;
+}
+// rays of our own through the level's tree: both questions, both versions
+void MadeUpRays(CpuContext* ctx, uint32_t node, uint32_t rays) {
+    static Leaf l{"made-up rays"}; static Dice d{0xA0761D6478BD642Full}; static uint64_t hits = 0, blocked = 0;
+    const CpuContext kept = *ctx;
+    {
+        Lower room(ctx, 0x400);
+        const uint32_t at = (ctx->gpr[1] + 0x80) & ~31u, ray = at, over = at + 0x20, sieve = at + 0x40, out = at + 0x80, two = at + 0x100;
+        const TreeNode n = ReadNode(node);
+        for (uint32_t i = 0; i < rays; ++i) {
+            float p[3], q[3], len = 0;
+            const float scale = d() % 3 == 0 ? 0.05f : d() % 2 ? 0.5f : 1.2f;
+            for (uint32_t k = 0; k < 3; ++k) { const float half = 0.5f * (n.hi[k] - n.lo[k]), mid = n.lo[k] + half; p[k] = mid + Around1(d) * half * 1.1f; q[k] = Around1(d) * half * scale; }
+            if (d() % 5 == 0) { const uint32_t k = d() % 3; q[k] = 0; if (d() % 2) q[(k + 1) % 3] = 0; } // along the axes
+            for (uint32_t k = 0; k < 3; ++k) len += q[k] * q[k];
+            len = std::sqrt(len); if (!(len > 0)) continue;
+            for (uint32_t k = 0; k < 3; ++k) { const float u = q[k] / len; WF(ray + 4 * k, p[k]); WF(ray + 12 + 4 * k, u); WF(over + 4 * k, 1.0f / u); }
+            W32(sieve, ~0u); W32(sieve + 4, ~0u); W32(sieve + 8, d() % 2 ? 0 : 1u << (d() % 32)); W32(sieve + 12, d() % 2 ? 0 : 1u << (d() % 32)); W32(sieve + 16, d() % 16 == 0 ? 4 : d() % 4);
+            if (d() % 4 == 0) { W32(sieve, static_cast<uint32_t>(d())); W32(sieve + 4, static_cast<uint32_t>(d())); }
+            float a, b;
+            if (!RayBox(n.lo, n.hi, ReadRay(ray), a, b)) continue;
+            a -= 0.0001f; b += 0.0001f;
+            const float most = d() % 3 == 0 ? 0.0f : len * 2.0f;
+            for (uint32_t k = 0; k < 72; k += 4) { W32(out + k, 0); W32(two + k, 0); }
+            auto set = [&](uint32_t r6, uint32_t r7) { ctx->gpr[3] = node; ctx->gpr[4] = ray; ctx->gpr[5] = sieve; ctx->gpr[6] = r6; ctx->gpr[7] = r7; ctx->fpr[1].d = a; ctx->fpr[2].d = b; ctx->fpr[3].d = most; };
+            set(out, over); { Plainly pl; g_games += Timed([&] { InvokeIndirectCpu(P3(0x8049D2D4u), ctx); }); }
+            set(two, over); g_ours += Timed([&] { Hit h = ReadHit(two); RayHit(ReadNode(node), ReadWay(ray, sieve, over, most), h, a, b); Plainly pl; WriteHit(ctx, two, h); });
+            std::string what = "hit"; Tell(l, SameHit(out, two, what), what);
+            hits += R8(out + 64) != 0;
+            set(over, 0); bool m = false; g_ours += Timed([&] { m = RayFree(ReadNode(node), ReadWay(ray, sieve, over, most), a, b); });
+            set(over, 0); { Plainly pl; g_games += Timed([&] { InvokeIndirectCpu(P3(0x8049CA4Cu), ctx); }); }
+            blocked += !m; Tell(l, ctx->gpr[3] == static_cast<uint32_t>(m), "free: the game " + std::to_string(ctx->gpr[3]) + ", here " + std::to_string(m));
+        }
+    }
+    *ctx = kept;
+    static uint64_t told = 0;
+    if (l.calls / 50000 != told) { told = l.calls / 50000; std::fprintf(stderr, "[fast] made-up rays: %llu, %llu found something, %llu blocked; time here %.0f ms, the game's %.0f ms\n", (unsigned long long)l.calls, (unsigned long long)hits, (unsigned long long)blocked, g_ours / 1e6, g_games / 1e6); std::fprintf(stderr, "[fast] made-up rays went:"); for (uint32_t v : g_ways) std::fprintf(stderr, " %u", v); std::fprintf(stderr, "\n"); }
+}
+} // namespace
+#endif
+// 8049D2D4: the same, but the nearest triangle and its plane into r6; r7: 1 / direction
+extern "C" bool Prime3_RayHit(CpuContext* ctx, [[maybe_unused]] uint32_t self) {
+    if (g_plain) return false;
+    const uint32_t node = ctx->gpr[3], ray = ctx->gpr[4], sieve = ctx->gpr[5], out = ctx->gpr[6], over = ctx->gpr[7];
+    const double from = ctx->fpr[1].d, till = ctx->fpr[2].d, most = ctx->fpr[3].d;
+    auto mine = [&](uint32_t to) { Hit h = ReadHit(to); RayHit(ReadNode(node), ReadWay(ray, sieve, over, most), h, static_cast<float>(from), static_cast<float>(till)); WriteHit(ctx, to, h); };
+#if !defined(__SWITCH__)
+    if (Setting() == 2) {
+        static Leaf l{"ray hit"};
+        {
+            Lower room(ctx, 0x200); const uint32_t two = (ctx->gpr[1] + 0x80) & ~31u;
+            for (uint32_t i = 0; i < 72; i += 4) W32(two + i, R32(out + i));
+            const CpuContext kept = *ctx; { Plainly p; mine(two); } *ctx = kept;
+            { Plainly p; InvokeIndirectCpu(self, ctx); }
+            std::string what; Tell(l, SameHit(out, two, what), what);
+        }
+        static uint32_t left = MadeUp() / 20;
+        if (left && R32(node + 32) == 1) { --left; MadeUpRays(ctx, node, 100); }
+        return true;
+    }
+#endif
+    if (Mode() == 0) return false;
+    mine(out);
+    return true;
+}
+// 804B7C3C: part r5 of the node r4 into r3
+extern "C" bool Prime3_TreeChild(CpuContext* ctx, [[maybe_unused]] uint32_t self) {
+    if (g_plain) return false;
+    auto mine = [](uint32_t node, uint32_t i) { const TreeNode n = ReadNode(node); float mid[3]; const uint32_t kind = ChildKind(n, i); Middle(n, mid); return Child(n, i, kind, mid); };
+#if !defined(__SWITCH__)
+    if (Setting() == 2) {
+        static Leaf l{"tree part"};
+        const uint32_t to = ctx->gpr[3], node = ctx->gpr[4], i = ctx->gpr[5]; const CpuContext kept = *ctx;
+        for (uint32_t k = 0; k <= 8; ++k) { // the one asked for comes last
+            const uint32_t which = k == 8 ? i : k; const TreeNode c = mine(node, which);
+            if (k < 8 && to == node) continue;
+            *ctx = kept; ctx->gpr[5] = which; { Plainly p; InvokeIndirectCpu(self, ctx); }
+            const TreeNode g = ReadNode(to); Tell(l, std::memcmp(&g, &c, sizeof g) == 0, "part " + std::to_string(which) + " kind " + std::to_string(c.kind));
+        }
+        return true;
+    }
+#endif
+    if (Mode() == 0) return false;
+    WriteNode(ctx->gpr[3], mine(ctx->gpr[4], ctx->gpr[5]));
+    return true;
+}
+// 804A4430: triangle r5 of the tree r4 into r3
+extern "C" bool Prime3_Triangle(CpuContext* ctx, [[maybe_unused]] uint32_t self) {
+    if (g_plain) return false;
+    const uint32_t to = ctx->gpr[3];
+#if !defined(__SWITCH__)
+    if (Setting() == 2) {
+        static Leaf l{"triangle"};
+        const Tri t = Triangle(ctx->gpr[4], ctx->gpr[5] & 0xFFFF); { Plainly p; InvokeIndirectCpu(self, ctx); }
+        bool same = R32(to + 40) == t.low && R32(to + 44) == t.high;
+        for (uint32_t i = 0; i < 9; ++i) same = same && R32(to + 4 * i) == std::bit_cast<uint32_t>((i < 3 ? t.a : i < 6 ? t.b : t.c)[i % 3]);
+        Tell(l, same, t.high & 0x01000000 ? "turned" : "straight");
+        return true;
+    }
+#endif
+    if (Mode() == 0) return false;
+    const Tri t = Triangle(ctx->gpr[4], ctx->gpr[5] & 0xFFFF);
+    for (uint32_t i = 0; i < 3; ++i) { WF(to + 4 * i, t.a[i]); WF(to + 12 + 4 * i, t.b[i]); WF(to + 24 + 4 * i, t.c[i]); }
+    W32(to + 40, t.low); W32(to + 44, t.high);
+    return true;
+}
+// 8049C6BC: where the ray r4 enters and leaves the box r3 (into r5 and r6), and whether it does
+extern "C" bool Prime3_RayBox(CpuContext* ctx, [[maybe_unused]] uint32_t self) {
+    if (g_plain) return false;
+#if !defined(__SWITCH__)
+    if (Setting() == 2) {
+        static Leaf l{"ray box"};
+        auto one = [&] { // the game leaves the numbers half done when it finds no way through; nobody reads them then
+            float lo[3], hi[3], a, b; RF3(ctx->gpr[3], lo); RF3(ctx->gpr[3] + 12, hi); const bool m = RayBox(lo, hi, ReadRay(ctx->gpr[4]), a, b);
+            const uint32_t x = ctx->gpr[5], y = ctx->gpr[6]; { Plainly p; InvokeIndirectCpu(self, ctx); }
+            Tell(l, ctx->gpr[3] == static_cast<uint32_t>(m) && R32(x) == std::bit_cast<uint32_t>(a) && R32(y) == std::bit_cast<uint32_t>(b), "the game " + std::to_string(ctx->gpr[3]) + ", here " + std::to_string(m));
+        };
+        if (l.calls == 0 && MadeUp()) {
+            const CpuContext kept = *ctx; Dice d{0xE7037ED1A0B428DBull}; uint64_t yes = 0;
+            { Lower room(ctx, 0x200); const uint32_t at = (ctx->gpr[1] + 0x80) & ~31u;
+              for (uint32_t i = 0; i < MadeUp(); ++i) {
+                  for (uint32_t k = 0; k < 3; ++k) { const float m = Around1(d) * 10, h = (Around1(d) + 1) * 8; WF(at + 4 * k, m - h); WF(at + 12 + 4 * k, m + h); WF(at + 32 + 4 * k, Around1(d) * 20); WF(at + 44 + 4 * k, d() % 9 == 0 ? 0.0f : d() % 9 == 0 ? Around1(d) * 0.0002f : Around1(d)); }
+                  ctx->gpr[3] = at; ctx->gpr[4] = at + 32; ctx->gpr[5] = at + 64; ctx->gpr[6] = at + 68; one(); yes += ctx->gpr[3];
+              } }
+            std::fprintf(stderr, "[fast] ray box: made-up ones %llu, %llu met\n", (unsigned long long)l.calls, (unsigned long long)yes);
+            *ctx = kept;
+        }
+        one();
+        return true;
+    }
+#endif
+    if (Mode() == 0) return false;
+    float lo[3], hi[3], a, b; RF3(ctx->gpr[3], lo); RF3(ctx->gpr[3] + 12, hi);
+    const bool m = RayBox(lo, hi, ReadRay(ctx->gpr[4]), a, b);
+    WF(ctx->gpr[5], a); WF(ctx->gpr[6], b); ctx->gpr[3] = m;
+    return true;
+}
+// 8030AEE4: whether the turned boxes r3 and r4 overlap
+extern "C" bool Prime3_BoxesMeet(CpuContext* ctx, [[maybe_unused]] uint32_t self) {
+    if (g_plain) return false;
+#if !defined(__SWITCH__)
+    if (Setting() == 2) {
+        static Leaf l{"boxes"};
+        auto one = [&] { const bool m = BoxesMeet(ctx->gpr[3], ctx->gpr[4]); { Plainly p; InvokeIndirectCpu(self, ctx); } Tell(l, ctx->gpr[3] == static_cast<uint32_t>(m), "the game " + std::to_string(ctx->gpr[3]) + ", here " + std::to_string(m)); };
+        if (l.calls == 0 && MadeUp()) {
+            const CpuContext kept = *ctx; Dice d{0x8EBC6AF09C88C6E3ull}; uint64_t yes = 0;
+            { Lower room(ctx, 0x200); const uint32_t at = (ctx->gpr[1] + 0x80) & ~31u;
+              for (uint32_t i = 0; i < MadeUp(); ++i) {
+                  for (uint32_t j = 0; j < 2; ++j) {
+                      const uint32_t o = at + 64 * j; float q[4], n = 0;
+                      for (float& v : q) { v = d() % 7 == 0 ? 0.0f : Around1(d); n += v * v; }
+                      n = std::sqrt(n); if (!(n > 0)) { q[0] = n = 1; }
+                      for (float& v : q) v /= n;
+                      const float w = q[0], x = q[1], y = q[2], z = q[3];
+                      const float m[9] = {1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y), 2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x), 2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)};
+                      for (uint32_t k = 0; k < 3; ++k) { for (uint32_t c = 0; c < 3; ++c) WF(o + 16 * k + 4 * c, m[3 * k + c]); WF(o + 16 * k + 12, Around1(d) * 5); WF(o + 48 + 4 * k, (Around1(d) + 1) * 2); }
+                  }
+                  ctx->gpr[3] = at; ctx->gpr[4] = at + 64; one(); yes += ctx->gpr[3];
+              } }
+            std::fprintf(stderr, "[fast] boxes: made-up ones %llu, %llu met\n", (unsigned long long)l.calls, (unsigned long long)yes);
+            *ctx = kept;
+        }
+        one();
+        return true;
+    }
+#endif
+    if (Mode() == 0) return false;
+    ctx->gpr[3] = BoxesMeet(ctx->gpr[3], ctx->gpr[4]);
+    return true;
+}
+// 8030FBD0: whether the triangle r5, r6, r7 reaches into the box with the middle r3 and half the size r4
+extern "C" bool Prime3_TriangleBox(CpuContext* ctx, [[maybe_unused]] uint32_t self) {
+    if (g_plain) return false;
+    auto mine = [ctx] { float v[5][3]; for (uint32_t i = 0; i < 5; ++i) RF3(ctx->gpr[3 + i], v[i]); return TriangleBox(v[0], v[1], v[2], v[3], v[4]); };
+#if !defined(__SWITCH__)
+    if (Setting() == 2) {
+        static Leaf l{"triangle box"};
+        auto one = [&] { const bool m = mine(); { Plainly p; InvokeIndirectCpu(self, ctx); } Tell(l, ctx->gpr[3] == static_cast<uint32_t>(m), "the game " + std::to_string(ctx->gpr[3]) + ", here " + std::to_string(m)); };
+        if (l.calls == 0 && MadeUp()) {
+            const CpuContext kept = *ctx; Dice d{0x589965CC75374CC3ull}; uint64_t yes = 0;
+            { Lower room(ctx, 0x200); const uint32_t at = (ctx->gpr[1] + 0x80) & ~31u;
+              for (uint32_t i = 0; i < MadeUp(); ++i) {
+                  const bool whole = d() % 4 == 0; // whole numbers: touching edges
+                  for (uint32_t j = 0; j < 5; ++j) for (uint32_t k = 0; k < 3; ++k) { float v = j == 1 ? (Around1(d) + 1) * 2 : Around1(d) * 6; if (whole) v = std::floor(v); WF(at + 12 * j + 4 * k, v); }
+                  for (uint32_t j = 0; j < 5; ++j) ctx->gpr[3 + j] = at + 12 * j;
+                  one(); yes += ctx->gpr[3];
+              } }
+            std::fprintf(stderr, "[fast] triangle box: made-up ones %llu, %llu met\n", (unsigned long long)l.calls, (unsigned long long)yes);
+            *ctx = kept;
+        }
+        one();
+        return true;
+    }
+#endif
+    if (Mode() == 0) return false;
+    ctx->gpr[3] = mine();
+    return true;
+}
+namespace {
+inline bool Inside(const TreeNode& n, const float* lo, const float* hi) { for (uint32_t k = 0; k < 3; ++k) if (!(n.lo[k] >= lo[k] && n.hi[k] <= hi[k])) return false; return true; }
+struct Gather { CpuContext* ctx; uint32_t self, cache, mid, half, node; float lo[3], hi[3]; };
+void Collect(const Gather& g, const TreeNode& n) { // the way down; triangles and parts wholly inside the box are the game's
+    for (uint32_t k = 0; k < 3; ++k) if (n.lo[k] > g.hi[k] || g.lo[k] > n.hi[k]) return;
+    if (n.kind != 1 || Inside(n, g.lo, g.hi)) {
+        WriteNode(g.node, n);
+        g.ctx->gpr[3] = g.node; g.ctx->gpr[4] = g.cache; g.ctx->gpr[5] = g.mid; g.ctx->gpr[6] = g.half; InvokeIndirectCpu(g.self, g.ctx);
+        return;
+    }
+    float mid[3]; Middle(n, mid);
+    for (uint32_t i = 0; i < 8; ++i) if (const uint32_t kind = ChildKind(n, i)) Collect(g, Child(n, i, kind, mid));
+}
+} // namespace
+// 804AF058: the triangles of the node r3 that reach into a box (r4: the box and the lists to fill, r5: its middle, r6: half its size)
+extern "C" bool Prime3_TreeCollect(CpuContext* ctx, uint32_t self) {
+    if (g_plain || R32(ctx->gpr[3] + 32) != 1) return false;
+    Gather g{ctx, self, ctx->gpr[4], ctx->gpr[5], ctx->gpr[6], 0, {}, {}}; const TreeNode n = ReadNode(ctx->gpr[3]);
+    RF3(R32(g.cache), g.lo); RF3(R32(g.cache) + 12, g.hi);
+    for (uint32_t k = 0; k < 3; ++k) if (n.lo[k] > g.hi[k] || g.lo[k] > n.hi[k]) return ObjectsOn();
+    if (Inside(n, g.lo, g.hi)) return false;
+    static uint32_t calls = 0;
+#if !defined(__SWITCH__)
+    static uint32_t tries = [] { const char* v = std::getenv("PRIME_ONLY"); return v && std::string(v) == "collect" ? 400u : 0u; }();
+    static bool busy = false;
+    if (Setting() == 2 && g_objects == 0 && tries && !busy) {
+        busy = true; // boxes of our own first, everything put back after each
+        static Dice d{0x2545F4914F6CDD1Dull};
+        const CpuContext kept = *ctx; const size_t one = Memory::kMem1Size, two = Memory::kMem2CachedEnd - Memory::kMem2CachedBase;
+        uint8_t *a = Memory::GetPointer(Memory::kMem1CachedBase), *b = Memory::GetPointer(Memory::kMem2CachedBase), *c = Memory::GetPointer(0xE0000000u, 0x4000);
+        const std::vector<uint8_t> first(a, a + one), second(b, b + two), third(c, c + 0x4000);
+        tries -= 100;
+        for (uint32_t i = 0; i < 100; ++i) {
+            const float scale = i % 4 == 0 ? 0.3f : i % 4 == 1 ? 0.1f : 0.03f; const uint32_t box = R32(g.cache);
+            for (uint32_t k = 0; k < 3; ++k) {
+                const float half = 0.5f * (n.hi[k] - n.lo[k]), m = n.lo[k] + half + Around1(d) * half, h = (Around1(d) + 1.05f) * half * scale;
+                WF(box + 4 * k, m - h); WF(box + 12 + 4 * k, m + h); WF(g.mid + 4 * k, m); WF(g.half + 4 * k, h);
+            }
+            InvokeIndirectCpu(self, ctx);
+            std::memcpy(a, first.data(), one); std::memcpy(b, second.data(), two); std::memcpy(c, third.data(), 0x4000); *ctx = kept;
+        }
+        busy = false;
+    }
+#endif
+    if (BothWays("collect", ctx, self, 50, calls)) return true;
+    if (!ObjectsOn()) return false;
+    Frame frame(ctx, 0x40);
+    g.node = ctx->gpr[1] + 0x10;
+    Collect(g, n);
+    return true;
 }

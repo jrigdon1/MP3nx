@@ -25,11 +25,13 @@ See `README.txt` in the kit for controls and settings.
 ## What works
 
 - Earlier builds were tested on a real Switch from the start through Bryyo and into SkyTown. Later areas are not tested
-  yet. Build 60 itself has only been tested in an emulator so far, see its release notes.
+  yet. Version 0.6 (build 61) itself has only been tested in an emulator so far, see its release notes.
 - **Languages:** English, German, French, Spanish and Italian, from the text on your own USA disc (voices stay English).
 - **60 fps option.** It reaches 60 in most places; heavy fights drop below it. Off is a steady 30.
 - **Faster in heavy scenes:** effects, the loop over a room's objects, room drawing, animated bodies and parts of the
   sound are native code now.
+- **Updates from inside the game** (from 0.6 on). When you load a save slot, the game looks for a newer version and offers to
+  load it, in place of the old WiiConnect24 connection. It loads only what changed.
 - **Port options** (press − and + together): language, 60 fps, Show FPS, texture pack, Joy-Con motion, aiming speed, and
   a page that shows what every button does.
 - **Button prompts** show the Switch's buttons for the way you play: handheld, separate Joy-Cons or a controller.

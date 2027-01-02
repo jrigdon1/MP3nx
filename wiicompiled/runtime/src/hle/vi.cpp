@@ -504,8 +504,13 @@ uint64_t s_lastPresentAnchorNanos = 0;
 // Sleeps to the same VI retrace boundary VIWaitForRetrace targets, servicing alarms every 1 ms so audio
 // DMA and timers keep running, then delivers that retrace so guest logic starts exactly on the grid.
 // Holds the producer until `deadline` while keeping alarms and audio serviced.
+double s_heldMs = 0.0; // producer thread only, see VI_HLE_TakeHeldMs
 void HoldUntil(Clock::time_point deadline) {
     constexpr auto kServiceSlice = 1ms;
+    struct Held {
+        Clock::time_point since = Clock::now();
+        ~Held() { s_heldMs += std::chrono::duration<double, std::milli>(Clock::now() - since).count(); }
+    } held;
     for (;;) {
         const auto now = Clock::now();
         if (now >= deadline) {
@@ -595,6 +600,9 @@ void VI_HLE_NoteGuestWait() {
     std::lock_guard<std::mutex> lock(s_lateTickMutex);
     s_lateTickWork.OnWaitStart(SteadyNanos());
 }
+
+// How long the producer was held for the screen since the last call, so that a game's own work can be told from waiting.
+double VI_HLE_TakeHeldMs() { return std::exchange(s_heldMs, 0.0); }
 
 void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
     if (s_presentSequenceActive.exchange(true, std::memory_order_acq_rel)) {

@@ -13,6 +13,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "port_update.h"
+
 #if defined(__SWITCH__)
 extern "C" int kartpad_opt(const char* key, int fallback); // perf.cfg
 #endif
@@ -48,11 +50,12 @@ struct State {
     Options options;
     int startedLanguage = 0; // the one this run of the game uses; read once at the start
     bool loaded = false, open = false, changed = false;
-    int row = 4, page = 0;   // page 0 the options, 1 the buttons
+    int row = 4, page = 0;   // page 0 the options, 1 the buttons, 2 the update page
     int shownLayout = 0;     // 0 handheld, 1 separate Joy-Cons with motion, 2 controller
     int layout = 0;          // the one in use
     uint32_t last = 0;
     bool swallow = false;    // until - and + are both let go
+    bool stopping = false, rest = false; // the update page: waiting for its worker to end; closed, until A and B are let go
     double alone[2] = {}, pulse[2] = {};
 };
 inline State g;
@@ -136,6 +139,31 @@ inline void Save() {
     std::fclose(f);
 }
 
+// "Check for Update" was chosen in the Trilogy menu.
+inline void OpenUpdate() {
+    if (PortUpdate::Busy()) return;
+    g.open = true;
+    g.page = 2;
+    g.stopping = false;
+    PortUpdate::Begin();
+}
+// The update page's buttons. Its worker must have ended before the page closes: a game may be started next.
+inline void UpdatePage(bool a, bool b) {
+    using PortUpdate::State;
+    const State state = PortUpdate::Get().state;
+    bool close = false;
+    if (PortUpdate::Busy()) {
+        if (b) { g.stopping = true; PortUpdate::Stop(); }
+    } else if (g.stopping) close = true;
+    else if (state == State::Offer) { if (a) PortUpdate::Accept(); close = b; }
+    else if (state == State::Failed) { if (a) PortUpdate::Begin(); close = b; }
+    else close = a || b;
+    if (!close) return;
+    g.open = g.stopping = false;
+    g.page = 0;
+    g.rest = true;
+}
+
 // The buttons the menu knows, as in wiimote_emulated_host.cpp's PadBit.
 struct Keys { uint32_t minus, plus, a, b, up, down, left, right; };
 
@@ -144,7 +172,8 @@ inline uint32_t Update(uint32_t down, float stickX, float stickY, int layout, co
     Get();
     g.layout = layout;
     const uint32_t both = k.minus | k.plus;
-    if ((down & both) == both && !g.swallow) {
+    if (g.rest && (down & (k.a | k.b)) == 0) g.rest = false;
+    if ((down & both) == both && !g.swallow && !(g.open && g.page == 2)) {
         g.swallow = true;
         g.open = !g.open;
         g.page = 0;
@@ -154,7 +183,7 @@ inline uint32_t Update(uint32_t down, float stickX, float stickY, int layout, co
         if (!g.open) Save();
     }
     if (g.swallow && (down & both) == 0) g.swallow = false;
-    owns = g.open || g.swallow;
+    owns = g.open || g.swallow || g.rest;
     uint32_t dirs = down;
     if (stickY > 0.6f) dirs |= k.up;
     if (stickY < -0.6f) dirs |= k.down;
@@ -164,6 +193,10 @@ inline uint32_t Update(uint32_t down, float stickX, float stickY, int layout, co
     g.last = dirs;
     if (owns) {
         if (!g.open) return 0;
+        if (g.page == 2) {
+            UpdatePage((pressed & k.a) != 0, (pressed & k.b) != 0);
+            return 0;
+        }
         if (g.page == 1) {
             if ((pressed & k.right) != 0) g.shownLayout = (g.shownLayout + 1) % 3;
             if ((pressed & k.left) != 0) g.shownLayout = (g.shownLayout + 2) % 3;

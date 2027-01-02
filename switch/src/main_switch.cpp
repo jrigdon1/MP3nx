@@ -15,6 +15,7 @@
 #include "handover_switch.h"
 #include "log_switch.h"
 #include "prof_switch.h"
+#include "update_switch.h"
 
 void PauseWatchStart();                                  // pause_switch.cpp
 void DrawProfileFinish();                                // the same
@@ -359,6 +360,7 @@ int main(int, char**) {
     std::printf("[switch] started, " PRIME_TITLE " build " PRIME_BUILD ", " PRIME_PROGRAM ", program at %p, heap %p..%p (%zu MiB)\n", static_cast<void*>(_start), static_cast<void*>(fake_heap_start), static_cast<void*>(fake_heap_end),
                 static_cast<size_t>(fake_heap_end - fake_heap_start) >> 20);
     std::printf("[sd] %s\n", way.c_str());
+    if (std::strcmp(PRIME_PROGRAM, "fe") == 0) UpdateSwitch::Recover();
     std::cout.clear();
     std::cerr.clear();
     std::atexit([] { g_clock.End(); });
